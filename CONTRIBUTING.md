@@ -20,7 +20,7 @@ A small fix goes straight to a pull request. A new feature or a change in behavi
 
 ## Set up
 
-The build needs Docker. The lint needs shfmt 3.13 and shellcheck 0.11. Trying a build needs a router on OpenWrt 24.10.2 or later. The [developer guide](https://docs.seedex.net/developer-guide/seedex-box) describes the project structure, the build, and how to install a build on a router.
+The build needs Docker. The lint needs shfmt 3.13 and shellcheck 0.12. Trying a build needs a router on OpenWrt 24.10.2 or later. The [developer guide](https://docs.seedex.net/developer-guide/seedex-box) describes the project structure, the build, and how to install a build on a router.
 
 ## Code style
 

@@ -370,7 +370,7 @@ svc_export() {
 svc_reset() {
 	/etc/init.d/"$SVC_ID" stop 2>/dev/null
 	_reset_sections "$SVC_ID" "$SVC_SECTION"
-	[ -z "${SVC_STORE_DIR:-}" ] || rm -f "$SVC_STORE_DIR"/*
+	[ -z "${SVC_STORE_DIR:-}" ] || rm -f "${SVC_STORE_DIR:?}"/*
 	log_info "$SVC_NAME: config reset"
 	echo "$SVC_NAME: config reset"
 }
