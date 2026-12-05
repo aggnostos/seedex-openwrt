@@ -207,9 +207,10 @@ do_file() {
 }
 
 _link_row() {
-	local n="$1" url ts state when="never synced" ok=false n_vpn n_proxy selected
+	local n="$1" url ts state when="never synced" ok=false disabled=false n_vpn n_proxy selected
 	url=$(uci -q get "seedex-link.$n.url")
 	selected=$(uci -q get "seedex-link.$n.config")
+	_link_disabled "$n" && disabled=true
 	if [ -f "$LINK_RUNDIR/$n" ]; then
 		read -r ts state <"$LINK_RUNDIR/$n"
 		when="$((($(date +%s) - ts) / 60)) min ago"
@@ -221,9 +222,9 @@ _link_row() {
 	fi
 	n_vpn=$(uci -q show seedex-vpn | grep -c "\.link='$n'")
 	n_proxy=$(uci -q show seedex-proxy | grep -c "\.link='$n'")
-	jq -n --arg name "$n" --arg url "$url" --arg when "$when" --argjson ok "$ok" \
+	jq -n --arg name "$n" --arg url "$url" --arg when "$when" --argjson ok "$ok" --argjson disabled "$disabled" \
 		--argjson vpn "$n_vpn" --argjson proxy "$n_proxy" --arg selected "$selected" \
-		'{name: $name, url: $url, ok: $ok, when: $when, vpn: $vpn, proxy: $proxy,
+		'{name: $name, url: $url, ok: $ok, disabled: $disabled, when: $when, vpn: $vpn, proxy: $proxy,
 		  selected: ($selected | split(" ") | map(select(length > 0)))}'
 }
 

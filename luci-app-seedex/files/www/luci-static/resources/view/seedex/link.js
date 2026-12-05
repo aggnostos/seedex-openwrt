@@ -43,12 +43,12 @@ return view.extend({
 			var selection = l.selected.indexOf('*') >= 0 ? _('everything')
 			              : l.selected.length ? l.selected.join(', ') : _('nothing');
 			return [
-				api.mark(l.ok),
+				api.mark(l.ok && !l.disabled),
 				l.name,
 				l.url,
-				'%d vpn, %d proxy'.format(l.vpn, l.proxy),
+				l.disabled ? _('Disabled') : '%d vpn, %d proxy'.format(l.vpn, l.proxy),
 				selection,
-				l.when,
+				l.disabled ? '' : l.when,
 				E('div', {}, [
 					api.button(_('Configs'), 'cbi-button-action', function() {
 						return self.openConfigs(l, refresh);

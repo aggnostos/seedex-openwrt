@@ -9,8 +9,14 @@
 #       option url         'https://203.0.113.5:8282'
 #       option token       '...'
 #       option fingerprint 'sha256//...'
+#       option disabled    '1'
 #       list   config      'router'
 #       list   config      'vless'
+#
+# Sync is enabled by default. `sdx link disable <name>` sets `disabled` to
+# '1' and drops the configs the link delivered; cron and bulk sync skip it.
+# The pairing and the selection stay. `sdx link enable <name>` clears the
+# pause and pulls the selected configs again.
 #
 # Every 30 minutes (cron) and on demand with `sdx link sync` the router
 # fetches the configs, replaces changed ones, adds new ones, drops the ones
