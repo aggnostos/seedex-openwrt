@@ -436,11 +436,20 @@ svc_export() {
 }
 
 svc_reset() {
-	/etc/init.d/"$SVC_ID" stop 2>/dev/null
+	local sig="sdx $SVC_NAME reset [--yes]" yes=0
+	case "${1:-}" in
+	--yes | -y)
+		yes=1
+		shift
+		;;
+	esac
+	no_args "$sig" "$@"
+	[ "$yes" = 1 ] || confirm "$sig" "reset $SVC_NAME and drop every entry and stored file?"
+	/etc/init.d/"$SVC_ID" stop >/dev/null 2>&1
 	_reset_sections "$SVC_ID" "$SVC_SECTION"
 	[ -z "${SVC_STORE_DIR:-}" ] || rm -f "${SVC_STORE_DIR:?}"/*
-	log_info "$SVC_NAME: config reset"
-	echo "$SVC_NAME: config reset"
+	log_info "$SVC_NAME: reset"
+	echo "reset $SVC_NAME"
 }
 
 svc_show() {
@@ -467,10 +476,7 @@ svc_common() {
 		no_args "sdx $SVC_NAME $action" "$@"
 		"svc_$action"
 		;;
-	reset)
-		no_args "sdx $SVC_NAME reset" "$@"
-		svc_reset
-		;;
+	reset) svc_reset "$@" ;;
 	config) svc_config "$@" ;;
 	*) return 127 ;;
 	esac

@@ -55,7 +55,7 @@ return view.extend({
 					var label = scope.options[scope.selectedIndex].text;
 					if (!confirm(_('Drop every entry and stored file for: %s?').format(label)))
 						return Promise.resolve();
-					return api.run(scope.value, 'reset').then(api.notify, api.fail);
+					return api.run(scope.value, 'reset', [ '--yes' ]).then(api.notify, api.fail);
 				}, self)
 			]), _('Stops the service and drops its entries and stored config files'))
 		]);

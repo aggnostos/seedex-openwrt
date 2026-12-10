@@ -8,12 +8,12 @@ log_err() { logger -p daemon.err -t "$TAG" "$@"; }
 log_debug() { logger -p daemon.debug -t "$TAG" "$@"; }
 
 die() {
-	printf '%s: %s\n' "${0##*/}" "$*" >&2
+	printf 'sdx: %s\n' "$*" >&2
 	exit 1
 }
 
 warn() {
-	printf '%s: %s\n' "${0##*/}" "$*" >&2
+	printf 'sdx: %s\n' "$*" >&2
 }
 
 hint() {
@@ -42,6 +42,19 @@ usage_error() {
 # Refuses arguments after a command that takes none: <signature> "$@".
 no_args() {
 	[ $# -eq 1 ] || usage_error "unexpected argument '$2'" "$1"
+}
+
+# Asks before a command destroys something: <signature> <question>.
+confirm() {
+	local answer=""
+	[ -t 0 ] || usage_error "confirmation requires a terminal or --yes" "$1"
+	printf 'sdx: %s [y/N] ' "$2" >&2
+	read -r answer || echo >&2
+	case "$answer" in
+	[Yy] | [Yy][Ee][Ss]) return 0 ;;
+	esac
+	warn "cancelled"
+	exit 1
 }
 
 # Lines of "signature<tab>description" in two columns. BusyBox awk counts

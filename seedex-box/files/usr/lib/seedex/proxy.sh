@@ -101,7 +101,7 @@ EOF
 	help_settings
 	cat <<EOF
 export	Print every config
-reset	Stop the service and drop every config
+reset [--yes]	Stop the service and drop every config
 EOF
 }
 

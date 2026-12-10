@@ -628,7 +628,7 @@ EOF
 	help_settings
 	cat <<EOF
 export	Print the rules; 'sdx import' takes them back
-reset	Stop the service and drop every rule
+reset [--yes]	Stop the service and drop every rule
 EOF
 }
 

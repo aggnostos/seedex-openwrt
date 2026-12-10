@@ -433,8 +433,8 @@ _link_sync_one() {
 	done
 	_link_merged_settle
 	rm -rf "$tmp"
-	for c in $selected; do
-		[ "$c" != "*" ] || continue
+	# An unquoted * would turn into the files of the current directory.
+	[ "$selected" = "*" ] || for c in $selected; do
 		case " $seen " in
 		*" $c "*) ;;
 		*) missing=$((missing + 1)) ;;
@@ -702,12 +702,43 @@ link_select() {
 	_link_sync_one "$name"
 }
 
+# A protocol as the server takes it over a link.
+_link_check_protocol() {
+	case "$1" in
+	[!A-Za-z0-9]* | *[!A-Za-z0-9._:=+-]*) usage_error "invalid protocol '$1'" "$2" ;;
+	esac
+	[ "${#1}" -le 64 ] || usage_error "invalid protocol '$1'" "$2"
+}
+
 link_run() {
-	local name="${1:-}" tmp code body rc
+	local name="${1:-}" tmp code body rc svc proto yes=0
+	local sig="sdx link run <name> {vpn|proxy} rotate [--yes] [<protocol>]"
 	_link_check_name "$name" "sdx link run <name> [<command> …]"
 	shift
 	_link_section "$name"
 	_link_enabled "$name"
+	case "${1:-} ${2:-}" in
+	"vpn rotate" | "proxy rotate")
+		svc="$1"
+		shift 2
+		[ "${1:-}" != --yes ] || {
+			yes=1
+			shift
+		}
+		proto="${1:-}"
+		[ $# -eq 0 ] || {
+			case "$proto" in
+			-*) usage_error "unknown option '$proto'" "$sig" ;;
+			"") usage_error "missing protocol" "$sig" ;;
+			esac
+			_link_check_protocol "$proto" "$sig"
+			shift
+			no_args "$sig" "$@"
+		}
+		[ "$yes" = 1 ] || confirm "$sig" "rotate $svc credentials on link '$name' for ${proto:-all configured protocols}? Existing clients stop working."
+		set -- "$svc" rotate --yes ${proto:+"$proto"}
+		;;
+	esac
 	tmp=$(mktemp)
 	code=$(jq -n --args '{args: $ARGS.positional}' -- "$@" |
 		_link_curl "$name" /v1/run -o "$tmp" -w '%{http_code}' --max-time 130 \
