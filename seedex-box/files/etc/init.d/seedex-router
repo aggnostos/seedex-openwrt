@@ -728,7 +728,7 @@ EOF
 	fi
 	rm -f "$bare" "$full" "$carry"
 	if [ "$rc" -ne 0 ]; then
-		log_err "failed to create nftables table"
+		log_fail "failed to create nftables table"
 		return 1
 	fi
 	log_debug "nftables configured"
@@ -942,7 +942,7 @@ publish_domains() {
 		rm -rf "$SEEDEX_ROUTER_DNS_DIR"
 		mv "$SEEDEX_ROUTER_DNS_DIR.new" "$SEEDEX_ROUTER_DNS_DIR"
 	fi
-	/etc/init.d/seedex-dns reload 2>/dev/null
+	SEEDEX_CONTROL_FILE="" /etc/init.d/seedex-dns reload 2>/dev/null
 	_dyn_forget
 	# shellcheck disable=SC2086
 	_domains_warm $warm
@@ -1035,6 +1035,10 @@ service_triggers() {
 }
 
 start_service() {
+	seedex_start router start_router
+}
+
+start_router() {
 	_load_config
 	_load_interfaces
 	seedex_config_stamp router
@@ -1044,9 +1048,9 @@ start_service() {
 
 	# Domain rules live in dnsmasq, which seedex-dns configures. It leaves
 	# dnsmasq to the domains published below: one restart instead of two.
-	if [ -z "${SEEDEX_BOOT:-}" ] && seedex_service_enabled dns && ! seedex_service_registered dns; then
+	if [ -z "${SEEDEX_BOOT:-}" ] && seedex_service_enabled dns && seedex_service_stopped dns; then
 		log_info "starting seedex-dns for the domain rules"
-		SEEDEX_DNS_DEFER=1 /etc/init.d/seedex-dns start
+		SEEDEX_DNS_DEFER=1 SEEDEX_CONTROL_FILE="" /etc/init.d/seedex-dns start
 	fi
 
 	_dns_wait
@@ -1059,7 +1063,7 @@ start_service() {
 	_domains_stage
 	setup_nftables || {
 		rm -f "$SEEDEX_ROUTER_DOMAINS_DIR"/*.new
-		/etc/init.d/seedex-dns reload 2>/dev/null
+		SEEDEX_CONTROL_FILE="" /etc/init.d/seedex-dns reload 2>/dev/null
 		return 1
 	}
 	_pins_forget_dropped
@@ -1093,14 +1097,16 @@ stop_service() {
 	if [ -n "${SEEDEX_RESTART:-}" ] && seedex_service_enabled router && _table_exists; then
 		[ -z "${SEEDEX_STOPPING:-}" ] || seedex_dns_bootstrap 1
 		log_info "stopped, the rules kept for the restart"
+		seedex_stopped router
 		return 0
 	fi
 	teardown_policy_routing
 	teardown_nftables
 	rm -rf "$ROUTER_RUNDIR"
 	# Stopping the whole box, dns stops next and takes the domains with it.
-	[ -n "${SEEDEX_STOPPING:-}" ] || /etc/init.d/seedex-dns reload 2>/dev/null
+	[ -n "${SEEDEX_STOPPING:-}" ] || SEEDEX_CONTROL_FILE="" /etc/init.d/seedex-dns reload 2>/dev/null
 	log_info "stopped"
+	seedex_stopped router
 }
 
 restart() {
@@ -1129,13 +1135,19 @@ reload_service() {
 		restart
 	else
 		seedex_config_stamp router
+		SEEDEX_REASON=""
 		download_lists new
-		reapply
+		if reapply; then
+			seedex_report started
+		else
+			seedex_state_clear router
+			seedex_report "$(seedex_error)"
+		fi
 		seedex_watchdog_wake
 	fi
 	if seedex_proxy_probe_stale; then
 		log_info "watchdog_url changed, restarting seedex-proxy for its urltest"
-		/etc/init.d/seedex-proxy restart
+		SEEDEX_CONTROL_FILE="" /etc/init.d/seedex-proxy restart
 	fi
 }
 
@@ -1172,4 +1184,5 @@ reapply() {
 	publish_domains
 	seedex_pin_sync
 	log_info "reapplied"
+	return 0
 }

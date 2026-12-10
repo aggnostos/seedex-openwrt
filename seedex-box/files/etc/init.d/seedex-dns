@@ -45,7 +45,7 @@ _resolver() {
 		RESOLVER_IPS="8.8.8.8 8.8.4.4 2001:4860:4860::8888 2001:4860:4860::8844"
 		;;
 	*)
-		log_err "unknown resolver '$RESOLVER' (cloudflare, quad9, google)"
+		log_fail "unknown resolver '$RESOLVER' (cloudflare, quad9, google)"
 		return 1
 		;;
 	esac
@@ -167,7 +167,7 @@ _write_dnsmasq_conf() {
 		_render_dnsmasq_conf "$max" >"$tmp"
 		_dnsmasq_conf_ok "$tmp" && break
 		if [ "$max" -eq 0 ]; then
-			log_err "dnsmasq rejected the generated config, keeping the previous one"
+			log_fail "dnsmasq rejected the generated config, keeping the previous one"
 			rm -f "$tmp"
 			return 1
 		fi
@@ -279,6 +279,10 @@ service_triggers() {
 }
 
 start_service() {
+	seedex_start dns start_dns
+}
+
+start_dns() {
 	_load_config
 	_resolver || return 1
 	seedex_config_stamp dns
@@ -287,14 +291,14 @@ start_service() {
 	nft delete table inet "$NFT_TABLE" 2>/dev/null
 	if [ "$INTERCEPT" -eq 1 ]; then
 		_setup_intercept || {
-			log_err "could not set up DNS interception"
+			log_fail "could not set up DNS interception"
 			return 1
 		}
 	fi
 
 	if [ "$UPSTREAM" = encrypted ]; then
 		[ -x "$DOH_PROXY" ] || {
-			log_err "$DOH_PROXY not found — install https-dns-proxy"
+			log_fail "$DOH_PROXY not found, install https-dns-proxy"
 			return 1
 		}
 		procd_open_instance 'doh'
@@ -322,12 +326,23 @@ start_service() {
 }
 
 reload_service() {
+	[ -f "$DNS_RUNDIR/upstream.ips" ] || return 0
+	SEEDEX_REASON=""
+	if reload_dns && [ -z "$SEEDEX_REASON" ]; then
+		seedex_report started
+	else
+		seedex_report "$(seedex_error)"
+		return 1
+	fi
+}
+
+reload_dns() {
 	_load_config
 	_resolver || return 1
-	[ -f "$DNS_RUNDIR/upstream.ips" ] || return 0
 	if ! md5sum -c -s "$DNS_RUNDIR/settings.md5" 2>/dev/null; then
 		log_info "settings changed, restarting"
 		start
+		seedex_service_running dns
 		return
 	fi
 	if [ "$UPSTREAM" = encrypted ] && [ -f "$DNS_RUNDIR/doh-pending" ]; then
@@ -338,6 +353,7 @@ reload_service() {
 		/etc/init.d/dnsmasq restart 2>/dev/null
 		log_debug "dnsmasq config reloaded"
 	fi
+	return 0
 }
 
 stop_service() {
@@ -354,4 +370,5 @@ stop_service() {
 	rm -rf "$DNS_RUNDIR"
 	seedex_dns_upstream_sync
 	log_info "stopped"
+	seedex_stopped dns
 }

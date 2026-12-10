@@ -275,38 +275,82 @@ _reset_sections() {
 	uci commit "$config"
 }
 
-_svc_registered() {
-	seedex_service_registered "$SVC_NAME"
+# Prints how a service took an action, or fails with the reason: <service>
+# <action> <answer of its init script>.
+control_outcome() {
+	local past reason
+	case "$2" in
+	stop) past=stopped ;;
+	*) past="$2ed" ;;
+	esac
+	case "$3" in
+	started | stopped) echo "$1: $past" ;;
+	already)
+		[ "$2" = stop ] || past=running
+		echo "$1: already $past"
+		;;
+	disabled) echo "$1: disabled, skipped" ;;
+	unconfigured) echo "$1: not configured" ;;
+	*)
+		reason="${3#error:}"
+		warn "$1: ${reason:-$2 failed}"
+		return 1
+		;;
+	esac
 }
 
-svc_start() { /etc/init.d/"$SVC_ID" start; }
+# Runs the init script: <init action> [<action to report>].
+_svc_control() {
+	local file answer
+	file=$(mktemp) || die "cannot create a temporary file"
+	SEEDEX_CONTROL_FILE="$file" /etc/init.d/"$SVC_ID" "$1" >/dev/null 2>&1
+	answer=$(cat "$file")
+	rm -f "${file:?}"
+	control_outcome "$SVC_NAME" "${2:-$1}" "$answer"
+}
+
+svc_start() {
+	if seedex_service_running "$SVC_NAME"; then
+		control_outcome "$SVC_NAME" start already
+	else
+		_svc_control start
+	fi
+}
 
 svc_enable() {
-	rm -f "$SEEDEX_DISABLED_DIR/$SVC_NAME"
-	echo "$SVC_NAME enabled"
+	if seedex_service_enabled "$SVC_NAME"; then
+		echo "$SVC_NAME: already enabled"
+	else
+		rm -f "${SEEDEX_DISABLED_DIR:?}/${SVC_NAME:?}"
+		echo "$SVC_NAME: enabled"
+	fi
 	svc_start
 }
 
 svc_disable() {
-	mkdir -p "$SEEDEX_DISABLED_DIR"
-	: >"$SEEDEX_DISABLED_DIR/$SVC_NAME"
-	echo "$SVC_NAME disabled"
+	if seedex_service_enabled "$SVC_NAME"; then
+		mkdir -p "$SEEDEX_DISABLED_DIR"
+		: >"$SEEDEX_DISABLED_DIR/$SVC_NAME"
+		echo "$SVC_NAME: disabled"
+	else
+		echo "$SVC_NAME: already disabled"
+	fi
 	svc_stop
 }
 
 svc_stop() {
-	_svc_registered || {
-		echo "$SVC_NAME is not running"
-		return 0
-	}
-	/etc/init.d/"$SVC_ID" stop
+	if seedex_service_stopped "$SVC_NAME"; then
+		control_outcome "$SVC_NAME" stop already
+	else
+		_svc_control stop
+	fi
 }
 
 svc_restart() {
-	if _svc_registered; then
-		/etc/init.d/"$SVC_ID" restart
+	if seedex_service_registered "$SVC_NAME"; then
+		_svc_control restart
 	else
-		svc_start
+		_svc_control start restart
 	fi
 }
 
@@ -414,11 +458,11 @@ svc_apply() {
 	[ -n "$pending" ] || seedex_config_stale "$SVC_NAME" || return "$SVC_NOOP"
 	if [ -n "$pending" ]; then
 		_swap_staged
-		uci commit "$SVC_ID"
-		echo "$SVC_ID saved"
+		uci commit "$SVC_ID" || die "cannot save $SVC_NAME changes"
+		echo "applied $SVC_NAME changes"
 	fi
-	if [ -n "${SVC_RELOAD:-}" ] && _svc_registered; then
-		/etc/init.d/"$SVC_ID" reload
+	if [ -n "${SVC_RELOAD:-}" ] && seedex_service_running "$SVC_NAME"; then
+		_svc_control reload
 	else
 		svc_restart
 	fi
@@ -427,8 +471,8 @@ svc_apply() {
 svc_revert() {
 	[ -n "$(uci changes "$SVC_ID" 2>/dev/null)" ] || return "$SVC_NOOP"
 	_drop_staged
-	uci revert "$SVC_ID"
-	echo "reverted $SVC_ID"
+	uci revert "$SVC_ID" || die "cannot revert $SVC_NAME changes"
+	echo "reverted $SVC_NAME changes"
 }
 
 svc_export() {

@@ -7,6 +7,13 @@ log_warn() { logger -p daemon.warn -t "$TAG" "$@"; }
 log_err() { logger -p daemon.err -t "$TAG" "$@"; }
 log_debug() { logger -p daemon.debug -t "$TAG" "$@"; }
 
+# An error that fails the start of the service: sdx shows it as the reason.
+SEEDEX_REASON=""
+log_fail() {
+	log_err "$@"
+	SEEDEX_REASON="${SEEDEX_REASON:+$SEEDEX_REASON; }$*"
+}
+
 die() {
 	printf 'sdx: %s\n' "$*" >&2
 	exit 1
@@ -96,13 +103,72 @@ seedex_service_registered() {
 	ubus call service list "{\"name\":\"seedex-$1\"}" 2>/dev/null | grep -q "\"seedex-$1\""
 }
 
+# How the last start of a service ended: started, stopped, or nothing after a
+# failure. procd keeps a service registered even when its start failed, and
+# drops one it stopped only later. It lives in /var/run, so a boot clears it.
+_seedex_state() {
+	cat "$SEEDEX_RUNDIR/$1.state" 2>/dev/null
+}
+
+seedex_service_running() {
+	[ "$(_seedex_state "$1")" = started ] && seedex_service_registered "$1"
+}
+
+seedex_service_stopped() {
+	case "$(_seedex_state "$1")" in
+	stopped) return 0 ;;
+	started) return 1 ;;
+	esac
+	! seedex_service_registered "$1"
+}
+
+seedex_state_clear() {
+	: >"$SEEDEX_RUNDIR/$1.state"
+}
+
+# rc.common drops the exit code of start_service, so an init script answers
+# sdx through a file: started, stopped, unconfigured or error:<reason>.
+seedex_report() {
+	[ -z "${SEEDEX_CONTROL_FILE:-}" ] || printf '%s\n' "$1" >"$SEEDEX_CONTROL_FILE"
+}
+
+seedex_error() {
+	printf 'error:%s\n' "$(printf '%s' "$SEEDEX_REASON" | tr '\n' ' ')"
+}
+
+seedex_stopped() {
+	mkdir -p "$SEEDEX_RUNDIR"
+	echo stopped >"$SEEDEX_RUNDIR/$1.state"
+	seedex_report stopped
+}
+
+# Runs the body of start_service: <service> <function>. The function sets
+# SEEDEX_UNCONFIGURED when there is nothing to start.
+seedex_start() {
+	local rc
+	SEEDEX_REASON="" SEEDEX_UNCONFIGURED=""
+	mkdir -p "$SEEDEX_RUNDIR"
+	seedex_state_clear "$1"
+	"$2"
+	rc=$?
+	if [ -n "$SEEDEX_UNCONFIGURED" ]; then
+		seedex_report unconfigured
+	elif [ "$rc" -ne 0 ] || [ -n "$SEEDEX_REASON" ]; then
+		seedex_report "$(seedex_error)"
+	else
+		echo started >"$SEEDEX_RUNDIR/$1.state"
+		seedex_report started
+	fi
+	return "$rc"
+}
+
 # The router brings up dns itself.
 seedex_start_router() {
 	[ -z "${SEEDEX_BOOT:-}" ] || return 0
 	seedex_service_enabled router || return 0
-	seedex_service_registered router && return 0
+	seedex_service_stopped router || return 0
 	log_info "starting seedex-router for the tunnels"
-	/etc/init.d/seedex-router start
+	SEEDEX_CONTROL_FILE="" /etc/init.d/seedex-router start
 }
 
 # What the service runs with: the saved config, never the pending changes.
@@ -439,7 +505,7 @@ _seedex_fw_add_device() {
 	local idx
 	_seedex_uci_stash firewall
 	idx=$(_seedex_find_wan_zone) || {
-		log_err "firewall: wan zone not found"
+		log_fail "firewall: wan zone not found"
 		return 1
 	}
 	local existing
@@ -479,7 +545,7 @@ seedex_nat_enable() {
 	if ! nft add table inet "$table" ||
 		! nft add chain inet "$table" postrouting \
 			'{ type nat hook postrouting priority srcnat; policy accept; }'; then
-		log_err "nftables setup failed"
+		log_fail "nftables setup failed"
 		nft delete table inet "$table" 2>/dev/null
 		return 1
 	fi
@@ -487,7 +553,7 @@ seedex_nat_enable() {
 		if nft add rule inet "$table" postrouting oifname "\"$iface\"" masquerade; then
 			_seedex_fw_add_device "$iface"
 		else
-			log_err "nft rule failed for $iface"
+			log_fail "nft rule failed for $iface"
 		fi
 	done
 	_seedex_fw_apply

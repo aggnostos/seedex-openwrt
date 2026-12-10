@@ -99,6 +99,28 @@ cmd_service() {
 	return "$rc"
 }
 
+# start, stop and restart over every service.
+cmd_control() {
+	local action="$1" dir svc answer status=0
+	dir=$(mktemp -d) || die "cannot create a temporary directory"
+	SEEDEX_CONTROL_DIR="$dir" /etc/init.d/seedex "$action" >/dev/null 2>&1
+	for svc in router vpn proxy dns; do
+		case "$action" in
+		stop) answer=$(cat "$dir/$svc.stop" 2>/dev/null) ;;
+		*) answer=$(cat "$dir/$svc.start" 2>/dev/null) ;;
+		esac
+		[ "$action" != restart ] || [ -s "$dir/$svc.stop" ] || answer=""
+		(
+			SVC_NAME="$svc"
+			# shellcheck source=files/usr/lib/seedex/service.sh
+			. /usr/lib/seedex/service.sh
+			control_outcome "$svc" "$action" "$answer"
+		) || status=1
+	done
+	rm -rf "${dir:?}"
+	return "$status"
+}
+
 # changes, apply and revert over every service that has pending changes.
 _pending_all() {
 	local action="$1" order="$SEEDEX_SERVICES" svc out rc did=0 failed=""
@@ -511,7 +533,7 @@ status)
 	;;
 start | stop | restart)
 	no_args "sdx $COMMAND" "$@"
-	/etc/init.d/seedex "$COMMAND"
+	cmd_control "$COMMAND"
 	;;
 changes | apply | revert)
 	no_args "sdx $COMMAND" "$@"

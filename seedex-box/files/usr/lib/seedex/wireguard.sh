@@ -116,19 +116,19 @@ wg_up() {
 	local address mtu staged err one added=0
 
 	command -v "$tool" >/dev/null 2>&1 || {
-		log_err "config '$name': $tool not installed"
+		log_fail "config '$name': $tool not installed"
 		return 1
 	}
 	address=$(wg_field "$config" Address 1)
 	[ -n "$address" ] || {
-		log_err "config '$name': no Address in '$config'"
+		log_fail "config '$name': no Address in '$config'"
 		return 1
 	}
 	mtu=$(wg_mtu "$config" "$name" "$want" "$fallback")
 
 	ip link delete "$iface" 2>/dev/null
 	ip link add dev "$iface" type "$link_type" 2>/dev/null || {
-		log_err "config '$name': cannot create $link_type interface '$iface'"
+		log_fail "config '$name': cannot create $link_type interface '$iface'"
 		return 1
 	}
 
@@ -137,8 +137,9 @@ wg_up() {
 		/^[[:space:]]*([Aa]ddress|[Mm][Tt][Uu]|[Dd][Nn][Ss]|[Tt]able|[Pp]re[UuDd]|[Pp]ost[UuDd]|[Ss]ave[Cc]onfig)/d
 	}' "$config" >"$staged"
 	if ! err=$("$tool" setconf "$iface" "$staged" 2>&1); then
-		err=$(printf '%s' "$err" | tr '\n' ' ')
-		log_err "config '$name': $tool setconf failed${err:+: $err}"
+		# wg quotes the value it rejects, which may be a key.
+		err=$(printf '%s' "$err" | sed "s/\`[^']*'/***/g" | tr '\n' ' ')
+		log_fail "config '$name': $tool setconf failed${err:+: $err}"
 		rm -f "$staged"
 		ip link delete "$iface" 2>/dev/null
 		return 1
@@ -154,7 +155,7 @@ wg_up() {
 		fi
 	done
 	[ "$added" -gt 0 ] || {
-		log_err "config '$name': no usable address in '$address'"
+		log_fail "config '$name': no usable address in '$address'"
 		ip link delete "$iface" 2>/dev/null
 		return 1
 	}

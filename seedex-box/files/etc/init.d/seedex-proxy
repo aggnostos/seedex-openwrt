@@ -77,18 +77,23 @@ _collect_enabled() {
 	ENABLED_CONFIGS=""
 	ENABLED_NAMES=""
 	ENABLED_RESERVED=""
+	ENABLED=0
 
 	_collect_one() {
 		local section="$1" enabled config name reserved
 		config_get_bool enabled "$section" enabled 0
 		[ "$enabled" -eq 1 ] || return 0
+		ENABLED=$((ENABLED + 1))
 
 		config_get config "$section" config ''
 		config_get name "$section" name "$section"
 		config_get_bool reserved "$section" reserved 0
-		[ -n "$config" ] || return 0
+		[ -n "$config" ] || {
+			log_fail "config '$name': missing config path"
+			return 0
+		}
 		[ -f "$config" ] || {
-			log_warn "config '$name': '$config' not found, skipping"
+			log_fail "config '$name': '$config' not found"
 			return 0
 		}
 		ENABLED_CONFIGS="$ENABLED_CONFIGS $config"
@@ -124,14 +129,11 @@ _assemble_config() {
 	rm -f "$SEEDEX_PROXY_API"
 	_api_prepare
 
-	[ -n "$ENABLED_CONFIGS" ] || {
-		log_err "no enabled proxy configs"
-		return 1
-	}
+	[ -n "$ENABLED_CONFIGS" ] || return 1
 	# shellcheck disable=SC2086
 	set -- $ENABLED_CONFIGS
 	[ $# -le "$MAX_TUNNELS" ] || {
-		log_err "$# proxy configs are enabled, at most $MAX_TUNNELS fit — disable some"
+		log_fail "$# proxy configs are enabled, at most $MAX_TUNNELS fit"
 		return 1
 	}
 
@@ -160,7 +162,7 @@ _assemble_config() {
 		                             | . + { _src: $e.key } ]) })
 		| .out
 	' $ENABLED_CONFIGS 2>/dev/null) || {
-		log_err "could not read outbounds from: $ENABLED_CONFIGS"
+		log_fail "could not read outbounds from: $ENABLED_CONFIGS"
 		return 1
 	}
 
@@ -227,15 +229,15 @@ _assemble_config() {
 		+ (if $api != "" and any($groups[]; (.entries | length) > 1)
 		   then { experimental: { clash_api: { external_controller: $api, secret: $secret } } }
 		   else {} end)' >"$CONFIG_FILE" || {
-		log_err "config assembly failed"
+		log_fail "config assembly failed"
 		rm -f "$CONFIG_FILE"
 		return 1
 	}
 	chmod 600 "$CONFIG_FILE"
 
 	local check_err
-	if ! check_err="$($SING_BOX_EXEC check -c "$CONFIG_FILE" 2>&1)"; then
-		log_err "config validation failed: $check_err"
+	if ! check_err="$($SING_BOX_EXEC check --disable-color -c "$CONFIG_FILE" 2>&1)"; then
+		log_fail "config validation failed: $check_err"
 		rm -f "$CONFIG_FILE"
 		return 1
 	fi
@@ -253,11 +255,20 @@ service_triggers() {
 }
 
 start_service() {
+	seedex_start proxy start_proxy
+}
+
+start_proxy() {
 	_load_config
 	seedex_config_stamp proxy
 	seedex_prune_configs seedex-proxy config "$SEEDEX_PROXY_DIR"
 	_collect_enabled
 
+	if [ "$ENABLED" -eq 0 ]; then
+		log_info "no enabled configs"
+		SEEDEX_UNCONFIGURED=1
+		return 1
+	fi
 	if ! _assemble_config; then
 		log_err "setup failed, not starting"
 		return 1
@@ -296,4 +307,5 @@ stop_service() {
 	_detach ""
 	rm -rf "$PROXY_RUNDIR"
 	log_info "stopped"
+	seedex_stopped proxy
 }

@@ -30,11 +30,59 @@ _wait_for_ifaces() {
 	log_warn "not every interface registered after ${IFACE_TIMEOUT}s, starting router anyway"
 }
 
+# sdx sets SEEDEX_CONTROL_DIR to learn how each step ended: every service has
+# a file of its own there for every action.
+_run_service() {
+	local file=""
+	[ -z "${SEEDEX_CONTROL_DIR:-}" ] || file="$SEEDEX_CONTROL_DIR/$1.$2"
+	SEEDEX_CONTROL_FILE="$file" "/etc/init.d/seedex-$1" "$2"
+}
+
+_note() {
+	[ -z "${SEEDEX_CONTROL_DIR:-}" ] || echo "$3" >"$SEEDEX_CONTROL_DIR/$1.$2"
+}
+
+_start_service() {
+	if seedex_service_running "$1"; then
+		_note "$1" start already
+	else
+		_run_service "$1" start
+	fi
+}
+
+_stop_service() {
+	local idle=0
+	! seedex_service_stopped "$1" || idle=1
+	_run_service "$1" stop 2>/dev/null
+	[ "$idle" = 0 ] || _note "$1" stop already
+}
+
+# The domains the router published reach dnsmasq here. An encrypted upstream
+# that does not resolve yet is no failure: the watchdog retries it.
+_reload_dns() {
+	local file reason
+	file=$(mktemp)
+	if SEEDEX_CONTROL_FILE="$file" /etc/init.d/seedex-dns reload >/dev/null 2>&1; then
+		reason=$(sed -n '/^error:/p' "$file")
+	else
+		reason=$(sed -n '/^error:./p' "$file")
+		reason="${reason:-error:reload failed}"
+	fi
+	rm -f "${file:?}"
+	[ -n "$reason" ] && seedex_service_running dns && [ ! -f "$SEEDEX_DNS_RUNDIR/doh-pending" ] || return 0
+	log_err "dns: ${reason#error:}"
+	seedex_state_clear dns
+	_note dns start "$reason"
+}
+
 start() {
 	log_info "starting"
 	mkdir -p "$SEEDEX_RUNDIR"
 
 	local svc
+	for svc in router vpn proxy dns; do
+		seedex_service_enabled "$svc" || _note "$svc" start disabled
+	done
 	export SEEDEX_BOOT=1
 	# Each dnsmasq restart costs seconds, so with the router coming up dns
 	# leaves dnsmasq alone and the router's published domains bring it in.
@@ -43,12 +91,11 @@ start() {
 	# and proxy stay in turn: both commit the firewall zone through uci.
 	local dns_pid=""
 	if seedex_service_enabled dns; then
-		/etc/init.d/seedex-dns start &
+		_start_service dns &
 		dns_pid=$!
 	fi
-	for svc in seedex-vpn seedex-proxy; do
-		seedex_service_enabled "${svc#seedex-}" || continue
-		[ -x "/etc/init.d/$svc" ] && /etc/init.d/$svc start
+	for svc in vpn proxy; do
+		! seedex_service_enabled "$svc" || _start_service "$svc"
 	done
 
 	if seedex_service_enabled vpn || seedex_service_enabled proxy; then
@@ -56,12 +103,10 @@ start() {
 	fi
 	[ -z "$dns_pid" ] || wait "$dns_pid"
 
-	if seedex_service_enabled router && ! seedex_service_registered router; then
-		/etc/init.d/seedex-router start
-	fi
+	! seedex_service_enabled router || _start_service router
 
 	unset SEEDEX_DNS_DEFER
-	seedex_service_enabled dns && /etc/init.d/seedex-dns reload 2>/dev/null
+	! seedex_service_enabled dns || _reload_dns
 
 	log_info "started"
 }
@@ -71,8 +116,8 @@ stop() {
 
 	local svc
 	export SEEDEX_STOPPING=1
-	for svc in seedex-router seedex-proxy seedex-vpn seedex-dns; do
-		/etc/init.d/$svc stop 2>/dev/null
+	for svc in router proxy vpn dns; do
+		_stop_service "$svc"
 	done
 	unset SEEDEX_STOPPING
 
