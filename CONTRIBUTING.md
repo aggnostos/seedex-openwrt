@@ -32,8 +32,6 @@ The build needs Docker. The lint needs shfmt 3.13 and shellcheck 0.12. Trying a 
 
 ## CLI contract
 
-> This contract describes target behavior. The current CLI may not implement it in full yet.
-
 This `sdx` contract applies to Seedex Agent on the server and Seedex Box on OpenWrt. The services and their startup order may differ. The command grammar, output streams, and exit codes are the same.
 
 ### Grammar
@@ -179,7 +177,7 @@ sdx <service> logs [-f]
 The first form shows Seedex logs for all services, the second for one service. Without `-f`, the command prints available entries and exits. With `-f`, it keeps reading new entries. No other options or operands are accepted. An extra argument or unknown option returns `2` before the log reader is started. Arguments are not forwarded to `logread` or `journalctl`. Entries go to `stdout`; diagnostics go to `stderr`.
 
 - **Box:** the command reads `logread` and filters by **exact tag**, not by a substring of the log line. `sdx logs` includes entries tagged `seedex` or `seedex-<service>` for any Box service. `sdx <service> logs` includes only the named service's `seedex-<service>` tag. LuCI (`rpcd do_logs`) calls `sdx logs` or `sdx <service> logs` without passing `-e`.
-- **Agent:** the service form reads `journalctl -t seedex-<service>`. The global form uses one query across `seedex` and all Agent service tags. The command becomes available with Agent's migration to journald.
+- **Agent:** the service form reads `journalctl -t seedex-<service>`. The global form uses one query across `seedex` and all Agent service tags.
 - For detailed filtering, help points to `logread` on Box or `journalctl` on Agent. The README and user guide describe both forms and the `-f` flag. Native arguments are not forwarded.
 
 When installing or upgrading Agent, the installer checks for `/var/log/journal/<machine-id>/system.journal`, using the machine ID from `/etc/machine-id`. If the file is missing, it warns on `stderr` and suggests setting `Storage=persistent` and restarting `systemd-journald`. The warning does not stop installation. The installer does not change journald settings. Existing log files and logrotate configurations are left in place.
@@ -192,14 +190,16 @@ When installing or upgrading Agent, the installer checks for `/var/log/journal/<
 
 When changing public behavior, update the affected command's help, the README, and both language versions of the user guide. Call out breaking changes explicitly:
 
-- Commands without a service are limited to the global list: `sdx config`, `sdx export`, `sdx rotate`, and `sdx add` on Agent, and `sdx reset` on Box now return `2`.
+- Commands without a service are limited to the global list: `sdx config`, `sdx export`, `sdx rotate`, and `sdx add` on Agent, plus `sdx reset` and `sdx export` on Box now return `2`.
 - Public names replace numeric selectors such as `#N`.
 - Remote execution moves from `sdx link <name> …` to `sdx link run <name> …`.
 - On Box, `sdx link show` now shows **local links**. The list of configurations offered by the server moves to `sdx link offers <name>`.
 - `reset`, `rotate`, and `remove --all` require confirmation.
 - Remote `rotate` over Link is supported only when both Box and Agent are upgraded. There is no fallback for an older peer.
 - On Agent, `sdx vpn config` and `sdx proxy config` no longer show secrets. `export` provides client configurations and links.
-- Global `start`, `stop`, and `restart` report one outcome per service, in a fixed order.
+- Global `start`, `stop`, and `restart` report one outcome per service, in a fixed order. Individual `start`, `stop`, and `restart` also print their outcome.
+- On Agent, global `start` and `restart` skip units disabled in systemd.
+- Agent logs move from files to journald.
 - On Box, `changes` shows records and changed key names without values, instead of raw UCI lines. If there are no changes, it prints `no pending changes`.
 - `sdx logs` on Box no longer forwards native options.
 

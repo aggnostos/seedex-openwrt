@@ -81,7 +81,7 @@ Run `sdx`:
 ```
 Uplink:
     [*] Internet                 118 ms
-    [*] Overlay (ger1-proxy)     286 ms
+    [*] Overlay (proxy)          286 ms
 
 [*] Router:
     Routing:      overlay
@@ -93,12 +93,12 @@ Uplink:
 
 [*] VPN:
     Configs:
-        [ ] ger1-awg-router    362 ms
-        [ ] ger1-wg-router     324 ms
+        [ ] awg-router         362 ms
+        [ ] wg-router          324 ms
 
 [*] Proxy:
     Configs:
-        [*] ger1-proxy (vless) 286 ms
+        [*] proxy (vless)      286 ms
 
 [*] DNS:
     Upstream:   encrypted
@@ -116,7 +116,7 @@ The **Uplink** section shows the tunnel that carries the traffic. In LuCI, the s
 
 If the router doesn't route traffic, use:
 
-- `sdx logs` to see the service logs.
+- `sdx logs` to see the service logs, `sdx vpn logs` for one service. Add `-f` to follow them.
 - `sdx restart` to restart services in the right order.
 
 ## Where to go next
