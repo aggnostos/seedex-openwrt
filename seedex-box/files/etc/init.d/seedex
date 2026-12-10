@@ -70,7 +70,7 @@ _reload_dns() {
 	fi
 	rm -f "${file:?}"
 	[ -n "$reason" ] && seedex_service_running dns && [ ! -f "$SEEDEX_DNS_RUNDIR/doh-pending" ] || return 0
-	log_err "dns: ${reason#error:}"
+	logger -p daemon.err -t seedex-dns "${reason#error:}"
 	seedex_state_clear dns
 	_note dns start "$reason"
 }

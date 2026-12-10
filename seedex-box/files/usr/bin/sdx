@@ -19,11 +19,11 @@ _svc() {
 	# shellcheck disable=SC1090  # path resolved at runtime
 	(
 		. "$(_lib "$svc")"
-		if [ "$1" = "--import" ]; then
-			svc_import_file "$2"
-		else
-			svc_dispatch "$@"
-		fi
+		case "$1" in
+		--import) svc_import_file "$2" ;;
+		--commit) svc_commit ;;
+		*) svc_dispatch "$@" ;;
+		esac
 	)
 }
 
@@ -38,6 +38,8 @@ _svc_help() {
 		{
 			printf "status\tShow %s status (also 'sdx %s' without arguments)\n" "$(_svc_label "$1")" "$1"
 			svc_help
+			printf "logs [-f]\tShow the log of the service, -f follows it;\n"
+			printf "\t'logread' filters it in detail\n"
 			printf '{help|-h|--help}\tShow this help\n'
 		} | help_rows
 	)
@@ -86,6 +88,10 @@ cmd_service() {
 		return
 		;;
 	esac
+	if [ "$action" = logs ]; then
+		cmd_logs "sdx $svc logs [-f]" "seedex-$svc" "$@"
+		return
+	fi
 	_svc_has "$svc" "$action" ||
 		usage_error "unknown action '$action'" "sdx $svc <action> [<args> …]"
 	_svc "$svc" "$action" "$@"
@@ -192,8 +198,34 @@ cmd_status() {
 	link_status
 }
 
+# The log of the given tags: <signature> <tags> [-f]. logread filters by a
+# pattern over the whole line, so the tag itself is compared here.
 cmd_logs() {
-	logread -e seedex "$@"
+	local sig="$1" tags="$2" follow=""
+	shift 2
+	if [ "${1:-}" = -f ]; then
+		follow=-f
+		shift
+	fi
+	case "${1:-}" in
+	-*) usage_error "unknown option '$1'" "$sig" ;;
+	esac
+	no_args "$sig" "$@"
+	(
+		# shellcheck disable=SC3040  # BusyBox ash has it
+		set -o pipefail
+		{
+			logread $follow -e '^seedex' || {
+				[ $? -gt 128 ] || warn "cannot read the log"
+				exit 1
+			}
+		} | awk -v tags=" $tags " '{
+			tag = $7
+			if (sub(/:$/, "", tag)) sub(/\[[0-9]+\]$/, "", tag)
+			else next
+			if (index(tags, " " tag " ")) { print; fflush() }
+		}'
+	) || return 1
 }
 
 # A link carries its secrets in the userinfo, the query or a base64 body, and
@@ -409,7 +441,9 @@ _config_ref() {
 	"") die "no vpn or proxy config named '$1' — see 'sdx vpn show' and 'sdx proxy show'" ;;
 	*[!a-z]*) die "both a vpn and a proxy config are named '$1' — rename one of them" ;;
 	esac
+	NAME="$1"
 	OWNER="$owners"
+	TAG="seedex-$owners"
 	CONFIG="seedex-$owners"
 	SID=$(uci -q show "$CONFIG" | awk -F'[.=]' -v n="'$1'" '$3 == "name" && substr($0, index($0, "=") + 1) == n { print $2; exit }')
 }
@@ -424,6 +458,7 @@ _config_saved() {
 	[ -n "$saved" ] || die "config '$1' is pending — save it with 'sdx apply' first"
 }
 
+# <option> <value>, an empty value deletes the option.
 _config_commit() {
 	_seedex_uci_stash "$CONFIG"
 	if [ -z "$2" ]; then
@@ -431,7 +466,7 @@ _config_commit() {
 	else
 		uci set "$CONFIG.$SID.$1=$2"
 	fi
-	uci commit "$CONFIG"
+	uci commit "$CONFIG" && log_info "$OWNER: updated config '$NAME' ($1)"
 	_seedex_uci_unstash "$CONFIG"
 }
 
@@ -552,7 +587,7 @@ unreserve)
 	cmd_reserve 0 "$@"
 	;;
 logs)
-	cmd_logs "$@"
+	cmd_logs "sdx logs [-f]" "seedex seedex-router seedex-vpn seedex-proxy seedex-dns seedex-link" "$@"
 	;;
 version | --version | -V)
 	no_args "sdx version" "$@"

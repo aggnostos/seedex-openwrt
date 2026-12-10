@@ -4,7 +4,7 @@
 'require seedex.api as api';
 
 var SCOPES = [ [ 'vpn', 'VPN' ], [ 'proxy', 'Proxy' ], [ 'router', 'Router' ] ];
-var LOG_SCOPES = [ [ '', _('All') ] ].concat(SCOPES, [ [ 'dns', 'DNS' ] ]);
+var LOG_SCOPES = [ [ '', _('All') ] ].concat(SCOPES, [ [ 'dns', 'DNS' ], [ 'link', 'Link' ] ]);
 
 function readFile(file) {
 	return new Promise(function(resolve, reject) {

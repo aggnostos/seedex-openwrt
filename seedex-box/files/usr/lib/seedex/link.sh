@@ -323,7 +323,7 @@ _link_unpack() {
 LINK_MERGED=""
 
 _link_merge_proxy() {
-	local link="$1" dir="$2" f new prefix sid name old p prio res selected
+	local link="$1" dir="$2" f new prefix sid name old p prio res selected merged=0
 	selected=$(_link_selected "$link")
 	for f in "$dir"/*-proxy.json; do
 		[ -f "$f" ] || continue
@@ -354,9 +354,10 @@ _link_merge_proxy() {
 		# shellcheck disable=SC2086
 		_link_repin "$new" $old
 		LINK_MERGED="$LINK_MERGED $new $prio $res"
+		_link_wanted "$selected" "*" || merged=1
 		echo "merged proxy configs:$old into '$new'"
 	done
-	uci commit seedex-link
+	[ "$merged" = 0 ] || { uci commit seedex-link && log_change "updated link '$link' (config)"; }
 }
 
 # Rules pinned to any of the old configs follow the one replacing them.
@@ -453,7 +454,7 @@ _link_sync_one() {
 			esac
 			# Repinned rules must not start a router nobody started.
 			if [ "$svc" = router ] && ! seedex_service_registered router; then
-				uci commit seedex-router
+				_svc router --commit
 				continue
 			fi
 			_link_apply "$svc" || status=1
@@ -533,6 +534,7 @@ link_add() {
 		}
 	done
 	uci commit seedex-link || die "link '$name' could not be saved"
+	log_change "added link '$name'"
 	_link_expose "$url"
 	echo "added link '$name'"
 	offered=$(_link_offer "$name") || exit $?
@@ -563,6 +565,7 @@ link_remove() {
 	uci delete "seedex-link.$name"
 	uci commit seedex-link || die "link '$name' could not be removed"
 	rm -f "${LINK_RUNDIR:?}/${name:?}"
+	log_change "removed link '$name'"
 	echo "removed link '$name'"
 	return "$status"
 }
@@ -582,6 +585,7 @@ link_toggle() {
 	if ! uci set "seedex-link.$name.disabled=$disabled" || ! uci commit seedex-link; then
 		die "link '$name' could not be saved"
 	fi
+	log_change "${action}d link '$name'"
 	echo "${action}d link '$name'"
 	if [ "$disabled" = 1 ]; then
 		_link_drop_configs "$name"
@@ -687,11 +691,13 @@ link_select() {
 	# Without a terminal, an empty selection needs a word of its own.
 	[ "${1:-}" != "--none" ] || set --
 	[ "${1:-}" != "--all" ] || set -- "*"
+	picked=$(_link_selected "$name")
 	uci -q delete "seedex-link.$name.config"
 	for c in "$@"; do
 		uci add_list "seedex-link.$name.config=$c"
 	done
 	uci commit seedex-link || die "link '$name' could not be saved"
+	[ "$picked" = "$(_link_selected "$name")" ] || log_change "updated link '$name' (config)"
 	case "$*" in
 	"") picked=none ;;
 	"*") picked=all ;;

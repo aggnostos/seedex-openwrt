@@ -1,6 +1,7 @@
 # shellcheck shell=ash
 SVC_NOOP=3
 SVC_ID="seedex-$SVC_NAME"
+TAG="$SVC_ID"
 SVC_EFFECT="Entry and settings changes wait for apply; service control and reset take effect immediately."
 
 _uci_sanitize_id() {
@@ -322,6 +323,7 @@ svc_enable() {
 		echo "$SVC_NAME: already enabled"
 	else
 		rm -f "${SEEDEX_DISABLED_DIR:?}/${SVC_NAME:?}"
+		log_change "enabled"
 		echo "$SVC_NAME: enabled"
 	fi
 	svc_start
@@ -331,6 +333,7 @@ svc_disable() {
 	if seedex_service_enabled "$SVC_NAME"; then
 		mkdir -p "$SEEDEX_DISABLED_DIR"
 		: >"$SEEDEX_DISABLED_DIR/$SVC_NAME"
+		log_change "disabled"
 		echo "$SVC_NAME: disabled"
 	else
 		echo "$SVC_NAME: already disabled"
@@ -452,13 +455,30 @@ svc_changes() {
 	printf '%s\n' "$lines"
 }
 
+log_change() {
+	log_info "$SVC_NAME: $*"
+}
+
+# Saves the pending changes, and only then records them in the log.
+svc_commit() {
+	local lines line
+	lines=$(svc_changes_list)
+	_swap_staged
+	uci commit "$SVC_ID" || die "cannot save $SVC_NAME changes"
+	[ -z "$lines" ] || printf '%s\n' "$lines" | sed "s/^\(added .*'\) (.*)$/\1/" | while IFS= read -r line; do
+		case "$line" in
+		"discarded unsaved "*) ;;
+		*) log_change "$line" ;;
+		esac
+	done
+}
+
 svc_apply() {
 	local pending
 	pending=$(uci changes "$SVC_ID" 2>/dev/null)
 	[ -n "$pending" ] || seedex_config_stale "$SVC_NAME" || return "$SVC_NOOP"
 	if [ -n "$pending" ]; then
-		_swap_staged
-		uci commit "$SVC_ID" || die "cannot save $SVC_NAME changes"
+		svc_commit
 		echo "applied $SVC_NAME changes"
 	fi
 	if [ -n "${SVC_RELOAD:-}" ] && seedex_service_running "$SVC_NAME"; then
@@ -492,7 +512,7 @@ svc_reset() {
 	/etc/init.d/"$SVC_ID" stop >/dev/null 2>&1
 	_reset_sections "$SVC_ID" "$SVC_SECTION"
 	[ -z "${SVC_STORE_DIR:-}" ] || rm -f "${SVC_STORE_DIR:?}"/*
-	log_info "$SVC_NAME: reset"
+	log_change "reset"
 	echo "reset $SVC_NAME"
 }
 

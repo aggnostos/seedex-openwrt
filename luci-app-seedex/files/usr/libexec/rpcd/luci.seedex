@@ -280,7 +280,7 @@ do_logs() {
 	svc=$(_field svc)
 	case "$svc" in
 	"") _run logs ;;
-	vpn | proxy | router | dns) _run logs -e "seedex-$svc" ;;
+	vpn | proxy | router | dns | link) _run "$svc" logs ;;
 	*) _error "unknown service: $svc" ;;
 	esac
 }
