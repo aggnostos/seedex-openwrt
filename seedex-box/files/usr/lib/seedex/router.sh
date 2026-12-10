@@ -604,7 +604,8 @@ svc_status() {
 	done
 	[ "$named" = 0 ] || seedex_service_up dns || {
 		seedex_service_enabled dns && n=start || n=enable
-		echo "  Domains match only through seedex-dns, which is not running: sdx dns $n"
+		warn "rules do not match domains while dns is stopped"
+		hint "sdx dns $n"
 	}
 }
 

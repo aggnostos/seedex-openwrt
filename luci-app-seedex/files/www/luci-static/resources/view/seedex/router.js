@@ -133,7 +133,7 @@ return view.extend({
 		var listUrl = api.input(s.list_url, 'https://example.org/domains.txt');
 		var listPath = api.input(s.list_path, '/etc/seedex/lists/custom.txt');
 		var listRefresh = api.input(s.list_refresh, '12h');
-		var iface = api.input(s.iface, 'nl1-awg-router');
+		var iface = api.input(s.iface, 'awg-router');
 		var oldDns = L.toArray(s.dns).join(', ');
 		var dns = api.input(oldDns, 'default');
 

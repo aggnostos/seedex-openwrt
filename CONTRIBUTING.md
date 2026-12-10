@@ -93,7 +93,7 @@ imported N, failed M, skipped K
 
 `skipped` applies **only** when processing a directory or subscription. When a single file or link is specified explicitly, an unknown file type, unsupported scheme, or unsupported transport counts as a failure (`failed`, exit code `1`).
 
-Within one import, distinct links with the same original name get suffixes `-2`, `-3`, and so on in input order, regardless of which names are already taken. Reimporting the same input produces the same names. The success message uses the original name. Conflicts with existing records are checked against the final name and count as failures without `--force`.
+Within one import, distinct links with the same original name get suffixes `-2`, `-3`, and so on in input order, regardless of which names are already taken. Reimporting the same input produces the same names. Both files and links are reported as `imported proxy config 'srv'`; a renamed link as `imported proxy config 'srv' as 'srv-2'`. Conflicts with existing records are checked against the final name and count as failures without `--force`.
 
 `uri.sh` distinguishes unsupported links from malformed ones so the importer can count them separately without parsing diagnostics. Skips alone do not affect the exit code. If any item fails, the command exits with `1`; successful imports stay pending. Individual errors go to `stderr`.
 

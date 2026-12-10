@@ -438,8 +438,8 @@ _config_ref() {
 	local owners
 	owners=$(seedex_config_priorities | awk -v n="$1" '$2 == n { print $1 }')
 	case "$owners" in
-	"") die "no vpn or proxy config named '$1' — see 'sdx vpn show' and 'sdx proxy show'" ;;
-	*[!a-z]*) die "both a vpn and a proxy config are named '$1' — rename one of them" ;;
+	"") die "config '$1' not found" ;;
+	*[!a-z]*) die "config '$1' is both a vpn and a proxy one, remove either" ;;
 	esac
 	NAME="$1"
 	OWNER="$owners"
@@ -454,8 +454,10 @@ _config_saved() {
 	local saved
 	_seedex_uci_stash "$CONFIG"
 	saved=$(uci -q get "$CONFIG.$SID.name")
+	SAVED_PRIORITY=$(uci -q get "$CONFIG.$SID.priority")
+	SAVED_RESERVED=$(uci -q get "$CONFIG.$SID.reserved")
 	_seedex_uci_unstash "$CONFIG"
-	[ -n "$saved" ] || die "config '$1' is pending — save it with 'sdx apply' first"
+	[ -n "$saved" ] || die_hint "config '$1' is not applied yet" "sdx apply"
 }
 
 # <option> <value>, an empty value deletes the option.
@@ -480,9 +482,9 @@ cmd_priority() {
 	fi
 	if [ -z "$name" ]; then
 		seedex_config_priorities | sort -k3,3nr -k2,2 | awk '
-			BEGIN { printf "%-24s %-6s %s\n", "Config", "Type", "Priority" }
-			{ printf "%-24s %-6s %s\n", $2, $1, $3; n++ }
-			END { if (!n) print "no vpn or proxy configs yet" }'
+			!n++ { printf "%-24s %-6s %s\n", "NAME", "TYPE", "PRIORITY" }
+			{ printf "%-24s %-6s %s\n", $2, $1, $3 }
+			END { if (!n) print "no vpn or proxy configs" }'
 		return 0
 	fi
 	_config_ref "$name"
@@ -491,9 +493,13 @@ cmd_priority() {
 		return 0
 	fi
 	_config_saved "$name"
+	if [ "$SAVED_PRIORITY" = "$value" ]; then
+		echo "config '$name' already has priority $value"
+		return 0
+	fi
 	_config_commit priority "$value"
 	seedex_watchdog_wake
-	echo "$name: priority $value — the watchdog uses it at its next check"
+	echo "updated config '$name' (priority $value)"
 }
 
 cmd_reserve() {
@@ -507,13 +513,17 @@ cmd_reserve() {
 	done
 	for name in "$@"; do
 		_config_ref "$name"
+		_config_saved "$name"
+		if [ "${SAVED_RESERVED:-0}" = "$flag" ]; then
+			echo "config '$name' already ${verb}d"
+			continue
+		fi
 		if [ "$flag" = 1 ]; then
 			_config_commit reserved 1
-			echo "$name: reserved for pinned rules, out of the overlay"
 		else
 			_config_commit reserved ""
-			echo "$name: back in the overlay"
 		fi
+		echo "${verb}d config '$name'"
 		iface=$(seedex_iface_for_config "$OWNER" "$name")
 		[ -z "$iface" ] || seedex_iface_set_reserved "$iface" "$flag"
 	done
