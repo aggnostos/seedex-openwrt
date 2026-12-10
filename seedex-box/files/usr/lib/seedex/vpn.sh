@@ -6,86 +6,54 @@ SVC_SECTION="config"
 SVC_STORE_DIR="$SEEDEX_VPN_DIR"
 SVC_CONFIG_KEYS="mtu"
 
-SVC_ACTIONS="start stop restart show enable disable remove config changes apply revert export reset"
+SVC_ENTRIES="configs"
+SVC_ACTIONS="status start stop restart show enable disable remove config changes apply revert export reset"
 
-_vpn_entry() {
-	local subcmd="$1"
-	shift
+_show_one() {
+	local path="$1" name enabled config iface
+	name=$(uci -q get "${path}.name")
+	enabled=$(uci -q get "${path}.enabled")
+	config=$(uci -q get "${path}.config")
 
-	case "$subcmd" in
-	show)
-		if [ $# -gt 1 ]; then
-			local ref first=1
-			for ref in "$@"; do
-				[ "$first" = 1 ] || echo
-				first=0
-				_vpn_entry show "$ref"
-			done
-			return 0
-		fi
-		local idx="$1"
-		if [ -z "$idx" ]; then
-			printf "    %-4s %-18s %-5s %-8s %s\n" "#" "NAME" "PROTO" "IFACE" "CONFIG"
+	field "Name:" "${name:-unnamed}"
+	field "Protocol:" "$(uci -q get "${path}.proto" || seedex_vpn_detect "$config" 2>/dev/null)"
+	field "State:" "$([ "$enabled" = "1" ] && echo "[*]" || echo "[ ]")"
+	iface=$(seedex_iface_for_config vpn "$name")
+	[ -z "$iface" ] || field "Interface:" "$iface"
+	[ -z "$iface" ] || field "MTU:" "$(cat "/sys/class/net/$iface/mtu" 2>/dev/null || echo -)"
+	field "Config:" "$config"
 
-			idx=0
-			while uci -q get "seedex-vpn.@config[$idx]" >/dev/null 2>&1; do
-				local name enabled config state iface proto
-				name=$(uci -q get "seedex-vpn.@config[$idx].name")
-				enabled=$(uci -q get "seedex-vpn.@config[$idx].enabled")
-				config=$(uci -q get "seedex-vpn.@config[$idx].config")
-				proto=$(uci -q get "seedex-vpn.@config[$idx].proto")
-				[ -n "$proto" ] || proto=$(seedex_vpn_detect "$config" 2>/dev/null)
-				iface=$(seedex_iface_for_config vpn "$name")
+	if [ -f "$config" ]; then
+		section "Contents:"
+		indent <"$config"
+	else
+		warn "config '${name:-unnamed}': its file is missing"
+	fi
+}
 
-				state="[ ]"
-				[ "$enabled" = "1" ] && state="[*]"
-				[ -f "$config" ] || config="${config:-none} (missing)"
-
-				printf "%s %-4s %-18s %-5s %-8s %s\n" \
-					"$state" "$idx" "${name:--}" "${proto:--}" "${iface:--}" "$config"
-				idx=$((idx + 1))
-			done
-			return 0
-		fi
-
-		local path
-		path=$(_section_at seedex-vpn config config "$idx" "vpn show") || exit $?
-
-		local name enabled config
-		name=$(uci -q get "${path}.name")
-		enabled=$(uci -q get "${path}.enabled")
-		config=$(uci -q get "${path}.config")
-
-		field "Name:" "${name:--}"
-		field "Protocol:" "$(uci -q get "${path}.proto" || seedex_vpn_detect "$config" 2>/dev/null)"
-		field "State:" "$([ "$enabled" = "1" ] && echo "[*]" || echo "[ ]")"
-		local iface
+_show_list() {
+	local idx=0 name enabled config state iface proto
+	uci -q get "seedex-vpn.@config[0]" >/dev/null 2>&1 || {
+		echo "no vpn configs"
+		return 0
+	}
+	printf "    %-18s %-5s %-8s %s\n" "NAME" "PROTO" "IFACE" "CONFIG"
+	while uci -q get "seedex-vpn.@config[$idx]" >/dev/null 2>&1; do
+		name=$(uci -q get "seedex-vpn.@config[$idx].name")
+		enabled=$(uci -q get "seedex-vpn.@config[$idx].enabled")
+		config=$(uci -q get "seedex-vpn.@config[$idx].config")
+		proto=$(uci -q get "seedex-vpn.@config[$idx].proto")
+		[ -n "$proto" ] || proto=$(seedex_vpn_detect "$config" 2>/dev/null)
 		iface=$(seedex_iface_for_config vpn "$name")
-		[ -z "$iface" ] || field "Interface:" "$iface"
-		[ -z "$iface" ] || field "MTU:" "$(cat "/sys/class/net/$iface/mtu" 2>/dev/null || echo -)"
-		field "Config:" "$config"
 
-		if [ -f "$config" ]; then
-			section "Contents:"
-			indent <"$config"
-		else
-			warn "config file is missing"
-		fi
-		;;
+		state="[ ]"
+		[ "$enabled" = "1" ] && state="[*]"
+		[ -f "$config" ] || config="${config:-none} (missing)"
 
-	enable)
-		_section_set_enabled seedex-vpn config config "vpn enable" 1 "$@"
-		;;
-
-	disable)
-		_section_set_enabled seedex-vpn config config "vpn disable" 0 "$@"
-		;;
-
-	remove)
-		_section_remove seedex-vpn config config "vpn remove" "$@"
-		;;
-
-	esac
+		printf "%s %-18s %-5s %-8s %s\n" \
+			"$state" "${name:-unnamed}" "${proto:--}" "${iface:--}" "$config"
+		idx=$((idx + 1))
+	done
 }
 
 _import_vpn() {
@@ -137,20 +105,17 @@ svc_status() {
 }
 
 svc_help() {
+	help_control
 	cat <<EOF
-start	Start the service
-stop	Stop the service
-restart	Restart the service
-show [#|name ...]	List entries, or show some	List configs, or show the named ones with their files
-enable [#|name ...]	Enable the service or entries	Enable the service, or the named configs
-disable [#|name ...]	Disable the service or entries	Disable the service (also at boot), or the named configs
-remove <#|name ...>	Remove entries	Remove configs and stage their files for removal
-config	Manage service settings	Show service settings, or get <key>, set k=v ...
-changes	Show pending UCI changes
-apply	Save pending changes and restart
-revert	Revert pending UCI changes
-export	Print the configuration; restore it with 'sdx import'
-reset	Drop every entry and its stored data
+enable [<name> …]	Enable the service, or the named configs
+disable [<name> …]	Disable the service, at boot too, or the named configs
+show [<name> …]	List configs, or show the named ones
+remove <name> …	Remove configs; 'sdx import' adds them
+EOF
+	help_settings
+	cat <<EOF
+export	Print every config
+reset	Stop the service and drop every config
 EOF
 }
 
@@ -163,20 +128,11 @@ svc_dispatch() {
 		if [ $# -eq 0 ]; then
 			"svc_$action"
 		else
-			_vpn_entry "$action" "$@"
+			_section_set_enabled "$SVC_ID" "$SVC_SECTION" "$action" "$@"
 		fi
 		;;
-	show | remove) _vpn_entry "$action" "$@" ;;
-	start) svc_start ;;
-	status) svc_status ;;
-	stop) svc_stop ;;
-	restart) svc_restart ;;
-	changes) svc_changes ;;
-	apply) svc_apply ;;
-	revert) svc_revert ;;
-	export) svc_export ;;
-	config) svc_config "$@" ;;
-	reset) svc_reset ;;
-	*) return 127 ;;
+	show) svc_show "$@" ;;
+	remove) _section_remove "$SVC_ID" "$SVC_SECTION" "$@" ;;
+	*) svc_common "$action" "$@" ;;
 	esac
 }

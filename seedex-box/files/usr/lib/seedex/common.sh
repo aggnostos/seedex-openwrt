@@ -16,25 +16,49 @@ warn() {
 	printf '%s: %s\n' "${0##*/}" "$*" >&2
 }
 
-usage() {
-	printf 'Usage: %s\n' "$*" >&2
+hint() {
+	printf 'hint: %s\n' "$*" >&2
+}
+
+die_hint() {
+	warn "$1"
+	hint "$2"
+	exit 1
+}
+
+# An invalid invocation: what is wrong with it, the form that applies and
+# where the help is.
+usage_error() {
+	local topic="${2#sdx }"
+	topic="${topic%% *}"
+	case "$topic" in
+	router | vpn | proxy | dns | link) topic=" $topic" ;;
+	*) topic="" ;;
+	esac
+	printf "sdx: %s\nusage: %s\nsee 'sdx%s help'\n" "$1" "$2" "$topic" >&2
 	exit 2
 }
 
-usage_block() {
-	local title="$1" row
-	shift
-	{
-		printf 'Usage: %s\n\n' "$title"
-		for row in "$@"; do
-			if [ -n "$row" ]; then
-				printf '  %s\n' "$row"
-			else
-				printf '\n'
-			fi
-		done
-	} >&2
-	exit 2
+# Refuses arguments after a command that takes none: <signature> "$@".
+no_args() {
+	[ $# -eq 1 ] || usage_error "unexpected argument '$2'" "$1"
+}
+
+# Lines of "signature<tab>description" in two columns. BusyBox awk counts
+# bytes, and the ellipsis takes three.
+help_rows() {
+	awk -F'\t' '{
+		plain = $1
+		gsub(/…/, ".", plain)
+		pad = 30 - length(plain)
+		if (pad < 0) {
+			print "  " $1
+			plain = ""
+			pad = 30
+			$1 = ""
+		}
+		printf "  %s%s  %s\n", $1, substr("                              ", 1, pad), $2
+	}'
 }
 
 section() {
@@ -587,7 +611,7 @@ seedex_config_states() {
 		enabled=$(uci -q get "${config}.@${type}[$idx].enabled")
 		reserved=$(uci -q get "${config}.@${type}[$idx].reserved")
 		priority=$(uci -q get "${config}.@${type}[$idx].priority")
-		name="${name:-#$idx}"
+		name="${name:-unnamed}"
 		idx=$((idx + 1))
 		iface="" via=""
 		[ "$enabled" = 1 ] && iface=$(seedex_iface_for_config "$owner" "$name")

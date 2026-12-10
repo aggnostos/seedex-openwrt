@@ -1,6 +1,11 @@
 # shellcheck shell=ash
+SVC_NAME="link"
 # shellcheck source=files/usr/lib/seedex/service.sh
 . /usr/lib/seedex/service.sh
+
+SVC_ENTRIES="links"
+SVC_EFFECT="Link changes take effect immediately; delivered configs wait for apply."
+SVC_ACTIONS="status show offers add select sync enable disable run remove"
 
 LINK_RUNDIR="$SEEDEX_RUNDIR/link"
 
@@ -12,18 +17,23 @@ _link_disabled() {
 	[ "$(uci -q get "seedex-link.$1.disabled")" = 1 ]
 }
 
-_link_disabled_message() {
-	printf "%s: sync is disabled; run 'sdx link enable %s' first\n" "$1" "$1"
+_link_enabled() {
+	! _link_disabled "$1" || die_hint "link '$1' is disabled" "sdx link enable $1"
 }
 
 _link_names() {
 	uci -q show seedex-link 2>/dev/null | sed -n 's/^seedex-link\.\([^.]*\)=link$/\1/p'
 }
 
+# A name is a UCI section too: <name> <signature>.
 _link_check_name() {
 	case "$1" in
-	"" | *[!A-Za-z0-9._-]* | -*) die "invalid link name '$1' — use letters, digits, dot, dash or underscore" ;;
-	add | remove | show | select | sync | disable | enable | help) die "'$1' is a link command, pick another name" ;;
+	"") usage_error "missing name" "$2" ;;
+	-*) usage_error "unknown option '$1'" "$2" ;;
+	*[!A-Za-z0-9_]*) usage_error "invalid link name '$1': letters, digits and underscore only" "$2" ;;
+	add | remove | show | select | sync | disable | enable | help)
+		usage_error "link name '$1' is reserved" "$2"
+		;;
 	esac
 }
 
@@ -40,7 +50,7 @@ _link_unreachable() {
 	local url
 	url=$(uci -q get "seedex-link.$1.url")
 	if [ "$2" = 90 ]; then
-		echo "$url presented a different certificate — if the server was reinstalled, pair again"
+		echo "$url presented a different certificate, pair again if the server was reinstalled"
 	else
 		echo "cannot reach $url"
 	fi
@@ -49,7 +59,7 @@ _link_unreachable() {
 _link_fetch() {
 	local name="$1" out="$2" code
 	if _link_disabled "$name"; then
-		_link_disabled_message "$name"
+		echo "sync is disabled"
 		return 1
 	fi
 	code=$(_link_curl "$name" /v1/configs -o "$out" -w '%{http_code}' --max-time 30 2>/dev/null) || {
@@ -59,16 +69,16 @@ _link_fetch() {
 	case "$code" in
 	200) ;;
 	401)
-		echo "the link rejected the token — pair again"
+		echo "the server rejected the token, pair again"
 		return 1
 		;;
 	*)
-		echo "the link answered HTTP $code"
+		echo "the server answered HTTP $code"
 		return 1
 		;;
 	esac
 	jq -e 'type == "object" and (.vpn | type) == "object" and (.proxy | type) == "object"' "$out" >/dev/null 2>&1 || {
-		echo "the link answered with something other than configs"
+		echo "the server answered with something other than configs"
 		return 1
 	}
 }
@@ -79,23 +89,23 @@ _link_place() {
 	base="${file##*/}"
 	name="${base%.*}"
 	reason=$(seedex_config_validate "$file" "$kind") || {
-		warn "$base from $link: $reason"
+		warn "link '$link': $base: $reason"
 		return 1
 	}
 	sid=$(_find_section_by_name "seedex-$svc" config "$name") || {
 		_svc "$svc" --import "$file" >/dev/null || return 1
 		sid=$(_find_section_by_name "seedex-$svc" config "$name") || return 1
 		uci set "seedex-$svc.$sid.link=$link"
-		echo "  + $svc $name"
+		echo "added $svc config '$name'"
 		return 0
 	}
 	local owner
 	owner=$(uci -q get "seedex-$svc.$sid.link")
 	if [ -z "$owner" ]; then
 		uci set "seedex-$svc.$sid.link=$link"
-		echo "  = $svc $name (now managed by $link)"
+		echo "adopted $svc config '$name'"
 	elif [ "$owner" != "$link" ]; then
-		warn "$svc config '$name' belongs to $owner, skipping"
+		warn "$svc config '$name' belongs to link '$owner'"
 		return 1
 	fi
 	dest=$(uci -q get "seedex-$svc.$sid.config")
@@ -110,7 +120,7 @@ _link_place() {
 	# running one until apply swaps it in.
 	staged=$(_stage_config "$file" "${dest%/*}") || return 1
 	uci set "seedex-$svc.$sid.staged=$staged"
-	echo "  ~ $svc $name"
+	echo "updated $svc config '$name'"
 }
 
 _link_sweep() {
@@ -127,7 +137,7 @@ _link_sweep() {
 		*" $name "*) continue ;;
 		esac
 		uci delete "seedex-$svc.$sid"
-		echo "  - $svc $name"
+		echo "removed $svc config '$name'"
 		removed=$((removed + 1))
 	done
 	[ "$removed" -gt 0 ]
@@ -158,7 +168,7 @@ _link_offer() {
 	payload="$tmp/configs.json"
 	if ! err=$(_link_fetch "$name" "$payload"); then
 		rm -rf "$tmp"
-		die "$name: $err"
+		die "link '$name': $err"
 	fi
 	_link_unpack "$payload" "$tmp"
 	for svc in vpn proxy; do
@@ -280,8 +290,8 @@ _link_pick_restore() {
 }
 
 _link_pick_or_die() {
-	[ -t 0 ] && [ -t 1 ] || die "no terminal — pass the configs by name: sdx link select $1 <config> ... | --all | --none"
-	command -v stty >/dev/null 2>&1 || die "stty not found — install the coreutils-stty package"
+	[ -t 0 ] && [ -t 1 ] || usage_error "the menu needs a terminal, name the configs" "$1"
+	command -v stty >/dev/null 2>&1 || die_hint "stty not found" "install the coreutils-stty package"
 }
 
 _link_unpack() {
@@ -344,7 +354,7 @@ _link_merge_proxy() {
 		# shellcheck disable=SC2086
 		_link_repin "$new" $old
 		LINK_MERGED="$LINK_MERGED $new $prio $res"
-		echo "  proxy:$old merge into $new"
+		echo "merged proxy configs:$old into '$new'"
 	done
 	uci commit seedex-link
 }
@@ -360,7 +370,8 @@ _link_repin() {
 			*) continue ;;
 			esac
 			uci set "$key=$new"
-			echo "  ~ router ${key#seedex-router.}=$new"
+			key="${key%.iface}"
+			echo "updated rule '$(uci -q get "$key.name" || echo unnamed)' (iface)"
 		done
 }
 
@@ -379,14 +390,14 @@ _link_merged_settle() {
 }
 
 _link_sync_one() {
-	local name="$1" tmp payload touched="" svc kind ext f keep rc err selected missing=0 seen c
+	local name="$1" tmp payload touched="" svc kind ext f keep rc err selected missing=0 seen c status=0
 	_link_disabled "$name" && return 0
 	tmp=$(mktemp -d)
 	payload="$tmp/configs.json"
 	if ! err=$(_link_fetch "$name" "$payload"); then
 		rm -rf "$tmp"
 		_link_record "$name" "error: $err"
-		warn "$name: $err"
+		warn "link '$name': $err"
 		return 1
 	fi
 	_link_unpack "$payload" "$tmp"
@@ -431,7 +442,7 @@ _link_sync_one() {
 	done
 
 	if [ -n "$touched" ] && [ "${LINK_NO_APPLY:-0}" = 1 ]; then
-		echo "$name: synced; the changes are pending until 'sdx apply'"
+		echo "synced link '$name' (pending until 'sdx apply')"
 	elif [ -n "$touched" ]; then
 		# Only the services the sync changed: pending edits of the others
 		# wait for the user's own apply.
@@ -445,18 +456,19 @@ _link_sync_one() {
 				uci commit seedex-router
 				continue
 			fi
-			_svc "$svc" apply >/dev/null
+			_link_apply "$svc" || status=1
 		done
-		echo "$name: synced, services restarted"
+		echo "synced link '$name'"
 	else
-		echo "$name: up to date"
+		echo "link '$name' already up to date"
 	fi
 	if [ "$missing" -gt 0 ]; then
 		_link_record "$name" "synced $missing"
-		warn "$name: $missing selected config(s) not offered by the server"
+		warn "link '$name': the server does not offer $missing of the selected configs"
 	else
 		_link_record "$name" "synced"
 	fi
+	return "$status"
 }
 
 _link_host() {
@@ -489,112 +501,142 @@ _link_expose() {
 	esac
 }
 
+_link_apply() {
+	_svc "$1" apply >/dev/null
+	case $? in
+	0 | "$SVC_NOOP") return 0 ;;
+	esac
+	return 1
+}
+
 link_add() {
-	local name="$1" url="$2" token="$3" fp="$4" offered
-	[ -n "$name" ] && [ -n "$url" ] && [ -n "$token" ] && [ -n "$fp" ] ||
-		usage "sdx link add <name> <url> <token> <fingerprint>"
-	_link_check_name "$name"
+	local name="${1:-}" url="${2:-}" token="${3:-}" fp="${4:-}" offered key
+	local sig="sdx link add <name> <url> <token> <fingerprint>"
+	[ $# -ge 4 ] && [ -n "$token" ] || usage_error "missing argument" "$sig"
+	_link_check_name "$name" "$sig"
 	case "$url" in
-	https://*) ;;
-	*) die "the url must start with https://" ;;
+	https://?*) ;;
+	*) usage_error "the url must start with https://" "$sig" ;;
 	esac
 	case "$fp" in
-	sha256//*) ;;
-	*) die "the fingerprint must look like sha256//..." ;;
+	sha256//?*) ;;
+	*) usage_error "the fingerprint must start with sha256//" "$sig" ;;
 	esac
-	uci -q get "seedex-link.$name" >/dev/null 2>&1 && die "link '$name' already exists
-remove it first with: sdx link remove $name"
+	shift 4
+	no_args "$sig" "$@"
+	! uci -q get "seedex-link.$name" >/dev/null 2>&1 || die_hint "link '$name' already exists" "sdx link remove $name"
 
-	uci set "seedex-link.$name=link"
-	uci set "seedex-link.$name.url=${url%/}"
-	uci set "seedex-link.$name.token=$token"
-	uci set "seedex-link.$name.fingerprint=$fp"
-	uci commit seedex-link
+	for key in "$name=link" "$name.url=${url%/}" "$name.token=$token" "$name.fingerprint=$fp"; do
+		uci set "seedex-link.$key" || {
+			uci -q revert seedex-link
+			die "link '$name' could not be saved"
+		}
+	done
+	uci commit seedex-link || die "link '$name' could not be saved"
 	_link_expose "$url"
 	echo "added link '$name'"
 	offered=$(_link_offer "$name") || exit $?
 	if [ -z "$offered" ]; then
-		echo "$name offers no configs yet — add some on the server, then: sdx link select $name"
+		echo "link '$name' offers no configs"
 	elif [ -t 0 ] && [ -t 1 ]; then
 		link_select "$name"
 	else
-		echo "pick the configs to import with: sdx link select $name"
+		hint "sdx link select $name"
 	fi
 }
 
 _link_drop_configs() {
-	local svc
+	local svc status=0
 	for svc in vpn proxy; do
-		! _link_sweep "$svc" "$1" "" || _svc "$svc" apply >/dev/null
+		! _link_sweep "$svc" "$1" "" || _link_apply "$svc" || status=1
 	done
+	return "$status"
 }
 
 link_remove() {
-	local name="$1"
-	[ -n "$name" ] || usage "sdx link remove <name>"
+	local name="${1:-}" sig="sdx link remove <name>" status=0
+	_link_check_name "$name" "$sig"
+	shift
+	no_args "$sig" "$@"
 	_link_section "$name"
-	_link_drop_configs "$name"
+	_link_drop_configs "$name" || status=1
 	uci delete "seedex-link.$name"
-	uci commit seedex-link
-	rm -f "$LINK_RUNDIR/$name"
+	uci commit seedex-link || die "link '$name' could not be removed"
+	rm -f "${LINK_RUNDIR:?}/${name:?}"
 	echo "removed link '$name'"
+	return "$status"
 }
 
 link_toggle() {
-	local sub="$1" name="${2:-}" disabled=0 state=enabled
-	[ "$#" -eq 2 ] && [ -n "$name" ] || usage "sdx link $sub <name>"
+	local action="$1" name="${2:-}" sig="sdx link $1 <name>" disabled=0 was=0
+	_link_check_name "$name" "$sig"
+	shift 2
+	no_args "$sig" "$@"
 	_link_section "$name"
-	if [ "$sub" = disable ]; then
-		disabled=1
-		state=disabled
-	fi
+	[ "$action" = enable ] || disabled=1
+	! _link_disabled "$name" || was=1
+	[ "$was" != "$disabled" ] || {
+		echo "link '$name' already ${action}d"
+		return 0
+	}
 	if ! uci set "seedex-link.$name.disabled=$disabled" || ! uci commit seedex-link; then
-		die "$name: could not save sync state"
+		die "link '$name' could not be saved"
 	fi
-	echo "$name: sync $state"
-	if [ "$sub" = disable ]; then
+	echo "${action}d link '$name'"
+	if [ "$disabled" = 1 ]; then
 		_link_drop_configs "$name"
 	else
 		_link_sync_one "$name"
 	fi
 }
 
+# The links as the box holds them, without their tokens or a request to the
+# server.
 link_show() {
-	local name="$1" tmp payload err svc ext f c mark any
-	[ -n "$name" ] || usage "sdx link show <name>"
+	local n selected
+	for n in "$@"; do
+		_link_check_name "$n" "sdx link show [<name> …]"
+	done
+	for n in "$@"; do
+		_link_section "$n"
+	done
+	# shellcheck disable=SC2046
+	[ $# -gt 0 ] || set -- $(_link_names)
+	[ $# -gt 0 ] || echo "no links"
+	for n in "$@"; do
+		selected=$(_link_selected "$n")
+		case "$selected" in
+		"*") selected=all ;;
+		"") selected=none ;;
+		esac
+		echo "$n:"
+		echo "  sync: $(_link_disabled "$n" && echo disabled || echo enabled)"
+		echo "  selection: $(printf '%s' "$selected" | sed 's/ /, /g')"
+	done
+}
+
+link_offers() {
+	local name="${1:-}" sig="sdx link offers <name>" offered svc c found mark
+	_link_check_name "$name" "$sig"
+	shift
+	no_args "$sig" "$@"
 	_link_section "$name"
-	_link_disabled "$name" && die "$(_link_disabled_message "$name")"
-	tmp=$(mktemp -d)
-	payload="$tmp/configs.json"
-	if ! err=$(_link_fetch "$name" "$payload"); then
-		rm -rf "$tmp"
-		die "$name: $err"
-	fi
-	_link_unpack "$payload" "$tmp"
+	_link_enabled "$name"
+	offered=$(_link_offer "$name") || exit $?
 	echo "$name:"
 	for svc in vpn proxy; do
-		case "$svc" in
-		vpn) ext=conf ;;
-		*) ext=json ;;
-		esac
-		any=0
-		for f in "$tmp/$svc"/*."$ext"; do
-			[ -f "$f" ] || continue
-			[ "$any" = 1 ] || echo "  $svc"
-			any=1
-			c="${f##*/}"
-			c="${c%.*}"
+		found=0
+		for c in $offered; do
+			[ "${c%%:*}" = "$svc" ] || continue
+			[ "$found" = 1 ] || echo "  $svc"
+			found=1
+			c="${c#*:}"
 			mark=0
-			[ "$(_owner_of "$svc" "$c")" = "$name" ] && mark=1
+			[ "$(_owner_of "$svc" "$c")" != "$name" ] || mark=1
 			echo "    $(seedex_mark "$mark") $c"
 		done
-		[ "$any" = 1 ] || echo "  $svc: none"
+		[ "$found" = 1 ] || echo "  $svc: none"
 	done
-	rm -rf "$tmp"
-	case "$(_link_selected "$name")" in
-	"*") echo "Selection: all" ;;
-	"") echo "Selection: none (pick with 'sdx link select $name')" ;;
-	esac
 }
 
 _owner_of() {
@@ -604,23 +646,39 @@ _owner_of() {
 }
 
 link_select() {
-	local name="$1" c offered picked
-	[ -n "$name" ] || usage "sdx link select <name> [<config> ... | --all | --none]"
+	local name="${1:-}" c offered picked sig="sdx link select <name> [<config> … | --all | --none]"
+	_link_check_name "$name" "$sig"
 	shift
-	_link_section "$name"
-	_link_disabled "$name" && die "$(_link_disabled_message "$name")"
 	case "${1:-}" in
-	--all | --none) [ $# -eq 1 ] || usage "sdx link select <name> [<config> ... | --all | --none]" ;;
+	--all | --none)
+		c="$1"
+		shift
+		no_args "$sig" "$@"
+		set -- "$c"
+		;;
+	*)
+		for c in "$@"; do
+			case "$c" in
+			-*) usage_error "unknown option '$c'" "$sig" ;;
+			"" | *[!A-Za-z0-9._-]*) usage_error "invalid config name '$c'" "$sig" ;;
+			esac
+		done
+		;;
 	esac
+	_link_section "$name"
+	_link_enabled "$name"
 	if [ $# -eq 0 ]; then
-		_link_pick_or_die "$name"
+		_link_pick_or_die "$sig"
 		offered=$(_link_offer "$name") || exit $?
-		[ -n "$offered" ] || die "$name offers no configs yet"
+		[ -n "$offered" ] || {
+			echo "link '$name' offers no configs"
+			return 0
+		}
 		picked=$(_link_selected "$name")
 		[ "$picked" = "*" ] && picked=$(printf '%s\n' "$offered" | sed 's/^[^:]*://' | tr '\n' ' ')
 		# shellcheck disable=SC2086
 		picked=$(_link_pick "$name — space: toggle, enter: confirm, a: all, n: none, q: cancel" "$picked" $offered) || {
-			echo "$name: selection unchanged"
+			echo "link '$name' left as it was"
 			return 0
 		}
 		# shellcheck disable=SC2086
@@ -628,67 +686,62 @@ link_select() {
 	fi
 	# Without a terminal, an empty selection needs a word of its own.
 	[ "${1:-}" != "--none" ] || set --
-	for c in "$@"; do
-		case "$c" in
-		--all) ;;
-		"" | *[!A-Za-z0-9._-]*) die "invalid config name '$c'" ;;
-		esac
-	done
+	[ "${1:-}" != "--all" ] || set -- "*"
 	uci -q delete "seedex-link.$name.config"
-	if [ "${1:-}" = "--all" ]; then
-		uci add_list "seedex-link.$name.config=*"
-		echo "$name: importing every config"
-	else
-		for c in "$@"; do
-			uci add_list "seedex-link.$name.config=$c"
-		done
-		if [ $# -eq 0 ]; then
-			echo "$name: importing nothing"
-		else
-			echo "$name: importing $*"
-		fi
-	fi
-	uci commit seedex-link
+	for c in "$@"; do
+		uci add_list "seedex-link.$name.config=$c"
+	done
+	uci commit seedex-link || die "link '$name' could not be saved"
+	case "$*" in
+	"") picked=none ;;
+	"*") picked=all ;;
+	*) picked=$(printf '%s' "$*" | sed 's/ /, /g') ;;
+	esac
+	echo "updated link '$name' (selection: $picked)"
 	LINK_NO_APPLY=1
-	_link_sync_one "$name" || echo "the selection is saved; the next sync will apply it"
+	_link_sync_one "$name"
 }
 
 link_run() {
-	local name="$1" tmp code body rc
+	local name="${1:-}" tmp code body rc
+	_link_check_name "$name" "sdx link run <name> [<command> …]"
 	shift
-	_link_disabled "$name" && die "$(_link_disabled_message "$name")"
+	_link_section "$name"
+	_link_enabled "$name"
 	tmp=$(mktemp)
 	code=$(jq -n --args '{args: $ARGS.positional}' -- "$@" |
 		_link_curl "$name" /v1/run -o "$tmp" -w '%{http_code}' --max-time 130 \
 			-H 'Content-Type: application/json' --data-binary @- 2>/dev/null) || {
 		rc=$?
 		rm -f "$tmp"
-		die "$(_link_unreachable "$name" "$rc")"
+		die "link '$name': $(_link_unreachable "$name" "$rc")"
 	}
 	body=$(cat "$tmp")
 	rm -f "$tmp"
 	case "$code" in
 	200) ;;
-	401) die "$name rejected the token — pair again" ;;
-	403) die "$name: $body" ;;
-	404) die "$name does not support commands — update seedex-agent" ;;
-	*) die "$name answered HTTP $code" ;;
+	401) die_hint "link '$name': the server rejected the token" "pair again" ;;
+	403) die "link '$name': $body" ;;
+	404) die_hint "link '$name': the server does not support commands" "update seedex-agent" ;;
+	*) die "link '$name': the server answered HTTP $code" ;;
 	esac
 	printf '%s' "$body" | jq -r '.output // empty | select(length > 0)'
 	printf '%s' "$body" | jq -r '.error // empty | select(length > 0)' >&2
 	rc=$(printf '%s' "$body" | jq -r '.code // 1')
 	if [ "$(printf '%s' "$body" | jq -r '.changed')" = true ]; then
-		echo
-		_link_sync_one "$name"
+		_link_sync_one "$name" || [ "$rc" != 0 ] || rc=1
 	fi
 	return "$rc"
 }
 
 link_sync() {
-	local name="$1" n status=0
-	if [ -n "$name" ]; then
+	local name="${1:-}" n status=0 sig="sdx link sync [<name>]"
+	if [ $# -gt 0 ]; then
+		_link_check_name "$name" "$sig"
+		shift
+		no_args "$sig" "$@"
 		_link_section "$name"
-		_link_disabled "$name" && die "$(_link_disabled_message "$name")"
+		_link_enabled "$name"
 		_link_sync_one "$name"
 		return
 	fi
@@ -726,32 +779,32 @@ link_status() {
 	[ "$any" = 1 ] || printf '%-10s none\n' "Link:"
 }
 
-cmd_link() {
-	local sub="${1:-}"
-	[ $# -eq 0 ] || shift
-	case "$sub" in
-	"") link_status ;;
-	add) link_add "$@" ;;
-	remove) link_remove "$@" ;;
-	sync) link_sync "$@" ;;
-	show) link_show "$@" ;;
-	select) link_select "$@" ;;
-	disable | enable) link_toggle "$sub" "$@" ;;
-	help | -h | --help)
-		usage_block "sdx link <command> [options]" \
-			"add <name> <url> <token> <fingerprint>   Pair with a server (the command 'sdx link add' prints)" \
-			"remove <name>                            Unpair and drop the configs it delivered" \
-			"show <name>                              List the configs the server offers" \
-			"select <name> [<config> ... | --all | --none]" \
-			"                                         Choose which of them to import (a menu without names)" \
-			"sync [<name>]                            Pull configs now (cron does it every 30 minutes)" \
-			"disable <name>                           Pause sync and drop the configs it delivered" \
-			"enable <name>                            Resume sync and pull the selected configs now" \
-			"<name> [<command> ...]                   Run the server's sdx: status, vpn add, proxy add ..."
+svc_help() {
+	cat <<EOF
+show [<name> …]	Show the links of this box, without their tokens
+offers <name>	Show the configs the server offers
+add <name> <url> <token> <fingerprint>	Pair with a server: its 'sdx link add <router>' prints
+	this command
+select <name> [<config> … | --all | --none]	Choose the configs to import, in a menu without names
+sync [<name>]	Pull the configs now and restart the services they
+	change; cron does it every 30 minutes
+enable <name>	Resume sync and pull the selected configs
+disable <name>	Pause sync and drop the configs the link delivered
+run <name> [<command> …]	Run sdx on the server: status, vpn add, proxy add …
+remove <name>	Unpair and drop the configs the link delivered
+EOF
+}
+
+svc_dispatch() {
+	local action="$1"
+	shift
+
+	case "$action" in
+	status)
+		no_args "sdx link status" "$@"
+		link_status
 		;;
-	*)
-		uci -q get "seedex-link.$sub" >/dev/null 2>&1 || die "unknown link command: $sub (add, remove, show, select, sync, disable, enable, or a link name)"
-		link_run "$sub" "$@"
-		;;
+	enable | disable) link_toggle "$action" "$@" ;;
+	*) "link_$action" "$@" ;;
 	esac
 }

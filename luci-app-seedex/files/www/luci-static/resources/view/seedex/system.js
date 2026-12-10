@@ -3,8 +3,8 @@
 'require ui';
 'require seedex.api as api';
 
-var SCOPES = [ [ '', _('All') ], [ 'vpn', 'VPN' ], [ 'proxy', 'Proxy' ], [ 'router', 'Router' ] ];
-var LOG_SCOPES = SCOPES.concat([ [ 'dns', 'DNS' ] ]);
+var SCOPES = [ [ 'vpn', 'VPN' ], [ 'proxy', 'Proxy' ], [ 'router', 'Router' ] ];
+var LOG_SCOPES = [ [ '', _('All') ] ].concat(SCOPES, [ [ 'dns', 'DNS' ] ]);
 
 function readFile(file) {
 	return new Promise(function(resolve, reject) {
@@ -30,7 +30,7 @@ return view.extend({
 
 	renderConfiguration: function() {
 		var self = this;
-		var scope = api.select('', SCOPES);
+		var scope = api.select('vpn', SCOPES);
 		var picker = E('input', { 'type': 'file', 'accept': '.conf,.json,text/plain,application/json' });
 
 		return E('div', { 'class': 'cbi-section' }, [

@@ -1,6 +1,7 @@
 # shellcheck shell=ash
 SVC_NOOP=3
 SVC_ID="seedex-$SVC_NAME"
+SVC_EFFECT="Entry and settings changes wait for apply; service control and reset take effect immediately."
 
 _uci_sanitize_id() {
 	local id
@@ -30,52 +31,41 @@ _uci_set_if() {
 	[ -n "$val" ] && uci set "${section}.${key}=${val}"
 }
 
-_ref_label() {
-	case "$1" in
-	*[!0-9]*) printf "'%s'" "$1" ;;
-	*) printf '#%s' "$1" ;;
-	esac
-}
-
-_section_at() {
-	local config="$1" type="$2" label="$3" ref="$4" cmd="$5" sid
-	[ -n "$ref" ] || usage "sdx $cmd <#|name>"
-	case "$ref" in
-	*[!0-9]*)
-		sid=$(_find_section_by_name "$config" "$type" "$ref") ||
-			die "$label '$ref' not found"
-		printf '%s\n' "${config}.${sid}"
-		;;
-	*)
-		sid=$(_section_id_at "$config" "$type" "$ref")
-		[ -n "$sid" ] || die "$label #$ref not found"
-		printf '%s\n' "${config}.${sid}"
-		;;
-	esac
-}
-
+# The UCI paths of the named entries, one per line. All of them must exist
+# before the first one changes.
 _sections_at() {
-	local config="$1" type="$2" label="$3" cmd="$4" ref
-	shift 4
-	[ $# -gt 0 ] || usage "sdx $cmd <#|name> ..."
+	local config="$1" type="$2" sig="$3" ref sid
+	shift 3
+	[ $# -gt 0 ] || usage_error "missing name" "$sig"
 	for ref in "$@"; do
-		_section_at "$config" "$type" "$label" "$ref" "$cmd" || exit $?
+		case "$ref" in
+		"") usage_error "missing name" "$sig" ;;
+		-*) usage_error "unknown option '$ref'" "$sig" ;;
+		esac
+	done
+	for ref in "$@"; do
+		sid=$(_find_section_by_name "$config" "$type" "$ref") ||
+			die "$type '$ref' not found"
+		printf '%s\n' "${config}.${sid}"
 	done
 }
 
 _section_set_enabled() {
-	local config="$1" type="$2" label="$3" cmd="$4" value="$5"
-	shift 5
-	local paths path ref word
-	paths=$(_sections_at "$config" "$type" "$label" "$cmd" "$@") || exit $?
-	[ "$value" = "1" ] && word=enabled || word=disabled
+	local config="$1" type="$2" action="$3" paths path ref value=1
+	shift 3
+	[ "$action" = enable ] || value=0
+	paths=$(_sections_at "$config" "$type" "sdx $SVC_NAME $action [<name> …]" "$@") || exit $?
 	for ref in "$@"; do
 		path="${paths%%
 *}"
 		paths="${paths#*
 }"
-		uci set "${path}.enabled=${value}"
-		echo "$label $(_ref_label "$ref") $word"
+		if [ "$(uci -q get "${path}.enabled" || echo 0)" = "$value" ]; then
+			echo "$type '$ref' already ${action}d"
+			continue
+		fi
+		uci set "${path}.enabled=${value}" || die "cannot $action $type '$ref'"
+		echo "${action}d $type '$ref'"
 	done
 }
 
@@ -84,8 +74,8 @@ _section_set() {
 	shift 6
 
 	local path
-	path=$(_section_at "$config" "$type" "$label" "$ref" "$cmd") || exit $?
-	[ $# -gt 0 ] || usage "sdx $cmd <#|name> key=value ..."
+	path=$(_sections_at "$config" "$type" "sdx $cmd <name> key=value …" "$ref") || exit $?
+	[ $# -gt 0 ] || usage_error "missing key=value" "sdx $cmd <name> key=value …"
 
 	local arg key val k ok changes=0
 	for arg in "$@"; do
@@ -103,87 +93,70 @@ settable: $allowed"
 		changes=$((changes + 1))
 	done
 
-	echo "$label $(_ref_label "$ref") updated ($changes change(s))"
+	echo "updated $label '$ref'"
 }
 
 _section_remove() {
-	local config="$1" type="$2" label="$3" cmd="$4"
-	shift 4
-	local paths path ref
-	paths=$(_sections_at "$config" "$type" "$label" "$cmd" "$@") || exit $?
+	local config="$1" type="$2" paths path ref
+	shift 2
+	paths=$(_sections_at "$config" "$type" "sdx $SVC_NAME remove <name> …" "$@") || exit $?
 	for ref in "$@"; do
 		path="${paths%%
 *}"
 		paths="${paths#*
 }"
 		uci delete "$path" 2>/dev/null
-		log_debug "${label}: removed $(_ref_label "$ref")"
-		echo "removed $label $(_ref_label "$ref")"
+		echo "removed $type '$ref'"
 	done
 }
 
-_module_config() {
-	local uci_config="$1" section="$2" keys="$3" subcmd="${4:-}"
-	shift 3
+_module_key_check() {
+	case " $SVC_CONFIG_KEYS " in
+	*" $1 "*) [ -n "$1" ] && return 0 ;;
+	esac
+	usage_error "unknown key '$1', one of: $SVC_CONFIG_KEYS" "$2"
+}
+
+svc_config() {
+	local subcmd="${1:-}" key arg val sig
 	[ $# -eq 0 ] || shift
 
 	case "$subcmd" in
 	"")
-		for key in $keys; do
-			local val
-			val=$(uci -q get "${uci_config}.${section}.${key}")
+		for key in $SVC_CONFIG_KEYS; do
+			val=$(uci -q get "$SVC_ID.main.$key")
 			printf "%-20s %s\n" "$key" "${val:-(not set)}"
 		done
 		;;
 	get)
-		local key="$1"
-		[ -n "$key" ] || {
-			usage "sdx ${uci_config#seedex-} config get <key>"
-		}
-		local valid=0
-		for k in $keys; do [ "$k" = "$key" ] && valid=1; done
-		[ "$valid" = "1" ] || {
-			warn "unknown key '$key'"
-			return 1
-		}
-		local val
-		val=$(uci -q get "${uci_config}.${section}.${key}")
+		sig="sdx $SVC_NAME config get <key>"
+		[ $# -gt 0 ] || usage_error "missing key" "$sig"
+		_module_key_check "$1" "$sig"
+		key="$1"
+		shift
+		no_args "$sig" "$@"
+		val=$(uci -q get "$SVC_ID.main.$key")
 		echo "${val:-(not set)}"
 		;;
 	set)
-		[ $# -gt 0 ] || usage "sdx ${uci_config#seedex-} config set key=value ..."
-		uci -q get "${uci_config}.${section}" >/dev/null ||
-			uci set "${uci_config}.${section}=${uci_config#seedex-}"
-		local arg key val k valid changes=0
+		sig="sdx $SVC_NAME config set key=value …"
+		[ $# -gt 0 ] || usage_error "missing key=value" "$sig"
 		for arg in "$@"; do
-			key="${arg%%=*}"
-			val="${arg#*=}"
-			[ "$arg" != "$key" ] && [ -n "$key" ] || die "expected key=value, got: $arg"
-
-			valid=0
-			for k in $keys; do [ "$k" = "$key" ] && valid=1; done
-			[ "$valid" = "1" ] || die "unknown key '$key'
-settable: $keys"
-
-			uci set "${uci_config}.${section}.${key}=${val}"
-			echo "  $key=$val"
-			changes=$((changes + 1))
+			case "$arg" in
+			?*=*) _module_key_check "${arg%%=*}" "$sig" ;;
+			*) usage_error "expected key=value, got '$arg'" "$sig" ;;
+			esac
 		done
-		log_debug "config: ${uci_config} set $changes key(s)"
+		uci -q get "$SVC_ID.main" >/dev/null || uci set "$SVC_ID.main=$SVC_NAME"
+		local keys=""
+		for arg in "$@"; do
+			uci set "$SVC_ID.main.$arg" || die "cannot set '${arg%%=*}'"
+			keys="${keys:+$keys, }${arg%%=*}"
+		done
+		echo "updated $SVC_NAME settings ($keys)"
 		;;
 	*)
-		set -- \
-			"(no command)                  Show all settings" \
-			"get <key>                     Get a setting" \
-			"set key=value ...             Set one or more settings" \
-			"" \
-			"Available keys:"
-		for key in $keys; do
-			local val
-			val=$(uci -q get "${uci_config}.${section}.${key}")
-			set -- "$@" "  $key (current: ${val:-(not set)})"
-		done
-		usage_block "sdx ${uci_config#seedex-} config [<command> [options]]" "$@"
+		usage_error "unknown action '$subcmd'" "sdx $SVC_NAME config [get <key> | set key=value …]"
 		;;
 	esac
 }
@@ -329,15 +302,102 @@ svc_restart() {
 	fi
 }
 
-svc_config() {
-	_module_config "$SVC_ID" main "$SVC_CONFIG_KEYS" "$@"
+# The pending changes: a line per entry with the keys they touch, never the
+# values. uci prints a value as shell would quote it, so one that holds a
+# line break runs over several lines.
+svc_changes_list() {
+	local sep sec type name keys key saved now shown all
+	sep=$(printf '\037')
+	uci changes "$SVC_ID" 2>/dev/null | awk -v p="$SVC_ID." -v q="'" '
+		function bare(v) {
+			sub("^" q, "", v)
+			sub(q "$", "", v)
+			gsub(q "\\\\" q q, q, v)
+			return v
+		}
+		function scan(v,    i, c) {
+			for (i = 1; i <= length(v); i++) {
+				c = substr(v, i, 1)
+				if (c == q) open = !open
+				else if (c == "\\" && !open) i++
+			}
+		}
+		{
+			value = $0
+			if (!open) {
+				head = $0
+				gone = (head ~ /^-/)
+				sub(/^[-+~^|@]/, "", head)
+				eq = index(head, "=")
+				value = eq ? substr(head, eq + 1) : ""
+				if (eq) head = substr(head, 1, eq - 1)
+				sub(/[-+]$/, "", head)
+				if (index(head, p) == 1) {
+					split(substr(head, length(p) + 1), k, ".")
+					sec = k[1]
+					key = k[2]
+					if (!(sec in seen)) order[++n] = sec
+					seen[sec] = 1
+					if (key == "" && gone) dropped[sec] = 1
+					else if (key == "") type[sec] = bare(value)
+					else if (!((sec, key) in touched)) {
+						touched[sec, key] = 1
+						keys[sec] = keys[sec] " " key
+					}
+					if (key == "name" && !gone) name[sec] = bare(value)
+				}
+			}
+			scan(value)
+		}
+		END {
+			for (i = 1; i <= n; i++) {
+				sec = order[i]
+				printf "%s\037%s\037%s\037%s\037%s\n", sec, type[sec], name[sec], keys[sec], dropped[sec]
+			}
+		}' | while IFS="$sep" read -r sec type name keys all; do
+		saved=$(command uci -q get "$SVC_ID.$sec")
+		now=$(uci -q get "$SVC_ID.$sec")
+		type="${now:-${saved:-$type}}"
+		if [ -n "$now" ]; then
+			name=$(uci -q get "$SVC_ID.$sec.name")
+		elif [ -n "$saved" ]; then
+			name=$(command uci -q get "$SVC_ID.$sec.name")
+		fi
+		name="${name:-unnamed}"
+		if [ -z "$now" ]; then
+			[ -n "$saved" ] && echo "removed $type '$name'" ||
+				echo "discarded unsaved $type '$name'"
+			continue
+		fi
+		# A section dropped and written anew may lack options it had.
+		[ -z "$all" ] || [ -z "$saved" ] || keys="$keys $(command uci -q show "$SVC_ID.$sec" |
+			sed -n "s/^$SVC_ID\.[^.=]*\.\([^=]*\)=.*/\1/p" | tr '\n' ' ')"
+		shown=""
+		for key in $keys; do
+			case " $shown " in
+			*" $key "*) continue ;;
+			esac
+			[ "$(command uci -q get "$SVC_ID.$sec.$key")" != "$(uci -q get "$SVC_ID.$sec.$key")" ] || continue
+			shown="${shown:+$shown }$key"
+		done
+		# staged names the file apply swaps in for the config.
+		keys=$(printf '%s' "$shown" | sed 's/\bstaged\b/config/; s/ /, /g')
+		keys="${keys:+ ($keys)}"
+		if [ "$type" != "${SVC_SECTION:-}" ]; then
+			echo "updated $SVC_NAME settings$keys"
+		elif [ -n "$saved" ]; then
+			echo "updated $type '$name'$keys"
+		else
+			echo "added $type '$name'$keys"
+		fi
+	done
 }
 
 svc_changes() {
-	local diff
-	diff=$(uci changes "$SVC_ID" 2>/dev/null)
-	[ -n "$diff" ] || return "$SVC_NOOP"
-	printf '%s\n' "$diff"
+	local lines
+	lines=$(svc_changes_list)
+	[ -n "$lines" ] || return "$SVC_NOOP"
+	printf '%s\n' "$lines"
 }
 
 svc_apply() {
@@ -349,7 +409,7 @@ svc_apply() {
 		uci commit "$SVC_ID"
 		echo "$SVC_ID saved"
 	fi
-	if [ "${1:-}" = reload ] && _svc_registered; then
+	if [ -n "${SVC_RELOAD:-}" ] && _svc_registered; then
 		/etc/init.d/"$SVC_ID" reload
 	else
 		svc_restart
@@ -373,4 +433,60 @@ svc_reset() {
 	[ -z "${SVC_STORE_DIR:-}" ] || rm -f "${SVC_STORE_DIR:?}"/*
 	log_info "$SVC_NAME: config reset"
 	echo "$SVC_NAME: config reset"
+}
+
+svc_show() {
+	local paths path first=1
+	[ $# -gt 0 ] || {
+		_show_list
+		return
+	}
+	paths=$(_sections_at "$SVC_ID" "$SVC_SECTION" "sdx $SVC_NAME show [<name> …]" "$@") || exit $?
+	for path in $paths; do
+		[ "$first" = 1 ] || echo
+		first=0
+		_show_one "$path"
+	done
+}
+
+# The actions that every service answers the same way.
+svc_common() {
+	local action="$1"
+	shift
+
+	case "$action" in
+	start | stop | restart | status | enable | disable | changes | apply | revert | export)
+		no_args "sdx $SVC_NAME $action" "$@"
+		"svc_$action"
+		;;
+	reset)
+		no_args "sdx $SVC_NAME reset" "$@"
+		svc_reset
+		;;
+	config) svc_config "$@" ;;
+	*) return 127 ;;
+	esac
+}
+
+help_control() {
+	cat <<EOF
+start	Start the service
+stop	Stop the service
+restart	Restart the service
+EOF
+}
+
+help_settings() {
+	cat <<EOF
+config	Show the settings
+config get <key>	Show one setting
+config set key=value …	Change settings, the keys are:
+EOF
+	# shellcheck disable=SC2086
+	printf '\t%s\n' $SVC_CONFIG_KEYS
+	cat <<EOF
+changes	Show pending changes
+apply	Save pending changes and restart the service
+revert	Drop pending changes
+EOF
 }

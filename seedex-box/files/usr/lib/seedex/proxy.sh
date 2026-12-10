@@ -6,78 +6,47 @@ SVC_SECTION="config"
 SVC_CONFIG_KEYS="log_level urltest_interval"
 SVC_STORE_DIR="$SEEDEX_PROXY_DIR"
 
-SVC_ACTIONS="start stop restart show enable disable remove config changes apply revert export reset"
+SVC_ENTRIES="configs"
+SVC_ACTIONS="status start stop restart show enable disable remove config changes apply revert export reset"
 
-_proxy_entry() {
-	local subcmd="$1"
-	shift
+_show_one() {
+	local path="$1" name enabled config
+	name=$(uci -q get "${path}.name")
+	enabled=$(uci -q get "${path}.enabled")
+	config=$(uci -q get "${path}.config")
 
-	case "$subcmd" in
-	show)
-		if [ $# -gt 1 ]; then
-			local ref first=1
-			for ref in "$@"; do
-				[ "$first" = 1 ] || echo
-				first=0
-				_proxy_entry show "$ref"
-			done
-			return 0
-		fi
-		local idx="$1"
-		if [ -z "$idx" ]; then
-			printf "    %-4s %-22s %s\n" "#" "NAME" "CONFIG"
+	field "Name:" "${name:-unnamed}"
+	field "State:" "$([ "$enabled" = "1" ] && echo "[*]" || echo "[ ]")"
+	field "Config:" "$config"
 
-			idx=0
-			while uci -q get "seedex-proxy.@config[$idx]" >/dev/null 2>&1; do
-				local name enabled config state
-				name=$(uci -q get "seedex-proxy.@config[$idx].name")
-				enabled=$(uci -q get "seedex-proxy.@config[$idx].enabled")
-				config=$(uci -q get "seedex-proxy.@config[$idx].config")
+	if [ -f "$config" ]; then
+		section "Outbounds:"
+		jq -r '.outbounds[] | "  \(.tag)  (\(.type))"' "$config" 2>/dev/null ||
+			warn "config '${name:-unnamed}': its file cannot be parsed"
+	else
+		warn "config '${name:-unnamed}': its file is missing"
+	fi
+}
 
-				state="[ ]"
-				[ "$enabled" = "1" ] && state="[*]"
-				[ -f "$config" ] || config="${config:-none} (missing)"
+_show_list() {
+	local idx=0 name enabled config state
+	uci -q get "seedex-proxy.@config[0]" >/dev/null 2>&1 || {
+		echo "no proxy configs"
+		return 0
+	}
+	printf "    %-22s %s\n" "NAME" "CONFIG"
+	while uci -q get "seedex-proxy.@config[$idx]" >/dev/null 2>&1; do
+		name=$(uci -q get "seedex-proxy.@config[$idx].name")
+		enabled=$(uci -q get "seedex-proxy.@config[$idx].enabled")
+		config=$(uci -q get "seedex-proxy.@config[$idx].config")
 
-				printf "%s %-4s %-22s %s\n" "$state" "$idx" "${name:--}" "$config"
-				idx=$((idx + 1))
-			done
-			return 0
-		fi
+		state="[ ]"
+		[ "$enabled" = "1" ] && state="[*]"
+		[ -f "$config" ] || config="${config:-none} (missing)"
 
-		local path
-		path=$(_section_at seedex-proxy config config "$idx" "proxy show") || exit $?
-
-		local name enabled config
-		name=$(uci -q get "${path}.name")
-		enabled=$(uci -q get "${path}.enabled")
-		config=$(uci -q get "${path}.config")
-
-		field "Name:" "${name:--}"
-		field "State:" "$([ "$enabled" = "1" ] && echo "[*]" || echo "[ ]")"
-		field "Config:" "$config"
-
-		if [ -f "$config" ]; then
-			section "Outbounds:"
-			jq -r '.outbounds[] | "  \(.tag)  (\(.type))"' "$config" 2>/dev/null ||
-				warn "could not parse $config"
-		else
-			warn "config file is missing"
-		fi
-		;;
-
-	enable)
-		_section_set_enabled seedex-proxy config config "proxy enable" 1 "$@"
-		;;
-
-	disable)
-		_section_set_enabled seedex-proxy config config "proxy disable" 0 "$@"
-		;;
-
-	remove)
-		_section_remove seedex-proxy config config "proxy remove" "$@"
-		;;
-
-	esac
+		printf "%s %-22s %s\n" "$state" "${name:-unnamed}" "$config"
+		idx=$((idx + 1))
+	done
 }
 
 _import_singbox() {
@@ -127,20 +96,17 @@ svc_status() {
 }
 
 svc_help() {
+	help_control
 	cat <<EOF
-start	Start the service
-stop	Stop the service
-restart	Restart the service
-show [#|name ...]	List entries, or show some	List configs, or show the named ones with their files
-enable [#|name ...]	Enable the service or entries	Enable the service, or the named configs
-disable [#|name ...]	Disable the service or entries	Disable the service (also at boot), or the named configs
-remove <#|name ...>	Remove entries	Remove configs and stage their files for removal
-config	Manage service settings	Show service settings, or get <key>, set k=v ...
-changes	Show pending UCI changes
-apply	Save pending changes and restart
-revert	Revert pending UCI changes
-export	Print the configuration; restore it with 'sdx import'
-reset	Drop every entry and its stored data
+enable [<name> …]	Enable the service, or the named configs
+disable [<name> …]	Disable the service, at boot too, or the named configs
+show [<name> …]	List configs, or show the named ones
+remove <name> …	Remove configs; 'sdx import' adds them
+EOF
+	help_settings
+	cat <<EOF
+export	Print every config
+reset	Stop the service and drop every config
 EOF
 }
 
@@ -153,20 +119,11 @@ svc_dispatch() {
 		if [ $# -eq 0 ]; then
 			"svc_$action"
 		else
-			_proxy_entry "$action" "$@"
+			_section_set_enabled "$SVC_ID" "$SVC_SECTION" "$action" "$@"
 		fi
 		;;
-	show | remove) _proxy_entry "$action" "$@" ;;
-	start) svc_start ;;
-	status) svc_status ;;
-	stop) svc_stop ;;
-	restart) svc_restart ;;
-	changes) svc_changes ;;
-	apply) svc_apply ;;
-	revert) svc_revert ;;
-	config) svc_config "$@" ;;
-	export) svc_export ;;
-	reset) svc_reset ;;
-	*) return 127 ;;
+	show) svc_show "$@" ;;
+	remove) _section_remove "$SVC_ID" "$SVC_SECTION" "$@" ;;
+	*) svc_common "$action" "$@" ;;
 	esac
 }

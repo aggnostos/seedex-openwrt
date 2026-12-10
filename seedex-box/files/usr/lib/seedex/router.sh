@@ -5,34 +5,54 @@ SVC_NAME="router"
 SVC_SECTION="rule"
 SVC_CONFIG_KEYS="default_route kill_switch watchdog_interval watchdog_url watchdog_timeout watchdog_mode watchdog_tolerance watchdog_checks"
 
-SVC_ACTIONS="start stop restart show add update enable disable remove config changes apply revert export reset"
+SVC_ENTRIES="rules"
+SVC_RELOAD=1
+SVC_ACTIONS="status start stop restart show add update enable disable remove config changes apply revert export reset"
 
-_reject_ctrl() {
+_has_ctrl() {
 	local nl='
 '
 	case "$1" in
-	*"$(printf '\t')"* | *"$(printf '\r')"* | *"$nl"*)
-		die "name must not contain tabs, newlines or carriage returns"
-		;;
+	*"$(printf '\t')"* | *"$(printf '\r')"* | *"$nl"*) return 0 ;;
 	esac
+	return 1
 }
 
-_check_mac() {
+# Each _bad_* prints what is wrong with the value, or fails when it is fine.
+_bad_mac() {
 	case "$1" in
-	[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) ;;
-	*) die "not a MAC address: $1 (expected aa:bb:cc:dd:ee:ff)" ;;
+	[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) return 1 ;;
 	esac
+	echo "not a MAC address: '$1'"
 }
 
-_check_client_ip() {
+_bad_client_ip() {
 	case "$1" in
-	"" | *[!0-9a-fA-F:./]* | */ | /*) die "not an IP address or CIDR: $1" ;;
-	*::* | *:*:*:*:*:*:*:*) ;;
-	*:*) die "not an IP address or CIDR: $1" ;;
-	*[!0-9./]*) die "not an IP address or CIDR: $1" ;;
-	*.*.*.*) ;;
-	*) die "not an IP address or CIDR: $1" ;;
+	"" | *[!0-9a-fA-F:./]* | */ | /*) ;;
+	*::* | *:*:*:*:*:*:*:*) return 1 ;;
+	*:* | *[!0-9./]*) ;;
+	*.*.*.*) return 1 ;;
 	esac
+	echo "not an IP address or CIDR: '$1'"
+}
+
+# A DNS server of a rule: an IPv4 or IPv6 address, with a port after #.
+_bad_dns() {
+	local addr="${1%%#*}" port=""
+	[ "$addr" = "$1" ] || {
+		port="${1#*#}"
+		case "$port" in
+		"" | *[!0-9]*)
+			echo "not a port: '$1'"
+			return 0
+			;;
+		esac
+	}
+	case "$addr" in
+	*/*) ;;
+	*) printf '%s\n' "$addr" | grep -qE "$SEEDEX_IPV4_RE|$SEEDEX_IPV6_RE" && return 1 ;;
+	esac
+	echo "not a DNS server address: '$1'"
 }
 
 _check_iface() {
@@ -40,23 +60,7 @@ _check_iface() {
 	for svc in vpn proxy; do
 		_find_section_by_name "seedex-$svc" config "$name" >/dev/null 2>&1 && return 0
 	done
-	die "no vpn or proxy config named '$name' — see 'sdx vpn show' and 'sdx proxy show'"
-}
-
-# A DNS server of a rule: an IPv4 or IPv6 address, with a port after #.
-_check_dns() {
-	local addr="${1%%#*}" port=""
-	[ "$addr" = "$1" ] || {
-		port="${1#*#}"
-		case "$port" in
-		"" | *[!0-9]*) die "not a port: $1" ;;
-		esac
-	}
-	case "$addr" in
-	*/*) die "not a DNS server address: $1" ;;
-	esac
-	printf '%s\n' "$addr" | grep -qE "$SEEDEX_IPV4_RE|$SEEDEX_IPV6_RE" ||
-		die "not a DNS server address: $1"
+	die "config '$name' not found"
 }
 
 # dns= sends a rule's domains to its own servers: a rule that matches
@@ -72,12 +76,6 @@ _rule_dns_allowed() {
 # dns=default drops the rule's servers: its domains go to the DNS service.
 _rule_dns_set() {
 	local path="$1" value="$2" v
-	[ -n "$value" ] || die "dns= takes server addresses or default"
-	if [ "$value" != default ]; then
-		for v in $(printf '%s' "$value" | tr ',' ' '); do
-			_check_dns "$v"
-		done
-	fi
 	uci -q delete "${path}.dns"
 	[ "$value" != default ] || return 0
 	for v in $(printf '%s' "$value" | tr ',' ' '); do
@@ -126,7 +124,7 @@ _rule_kind_allows() {
 }
 
 _rule_list() {
-	local path="$1" key="$2" op="$3" values="$4" v label adds=0
+	local path="$1" key="$2" op="$3" values="$4" v adds=0
 	[ "$op" = del ] || [ -z "$values" ] || adds=1
 	case "$key" in
 	client_mac | client_ip)
@@ -139,357 +137,270 @@ _rule_list() {
 	esac
 	[ "$op" != set ] || uci -q delete "${path}.${key}"
 	for v in $(printf '%s' "$values" | tr ',' ' '); do
-		case "$key" in
-		client_mac)
-			_check_mac "$v"
-			v=$(echo "$v" | tr 'A-F' 'a-f')
-			;;
-		client_ip) _check_client_ip "$v" ;;
-		esac
+		[ "$key" != client_mac ] || v=$(echo "$v" | tr 'A-F' 'a-f')
 		if [ "$op" = del ]; then
-			uci del_list "${path}.${key}=${v}"
-			echo "  - $key '$v'"
+			uci -q del_list "${path}.${key}=${v}"
 		else
 			uci add_list "${path}.${key}=${v}"
-			echo "  + $key '$v'"
 		fi
 	done
-	[ "$op" != set ] || [ -n "$values" ] || echo "  - all ${key}s"
-	changes=$((changes + 1))
 }
 
-_router_entry() {
-	local subcmd="$1"
-	shift
-
-	case "$subcmd" in
-	show)
-		if [ $# -gt 1 ]; then
-			local ref first=1
-			for ref in "$@"; do
-				[ "$first" = 1 ] || echo
-				first=0
-				_router_entry show "$ref"
-			done
-			return 0
-		fi
-		local idx="$1"
-		if [ -z "$idx" ]; then
-			printf "    %-4s %-20s %-7s %s\n" "#" "NAME" "TYPE" "SOURCE"
-
-			idx=0
-			while uci -q get "seedex-router.@rule[$idx]" >/dev/null 2>&1; do
-				local name type enabled list_url list_path pin
-				name=$(uci -q get "seedex-router.@rule[$idx].name")
-				type=$(uci -q get "seedex-router.@rule[$idx].type")
-				pin=$(uci -q get "seedex-router.@rule[$idx].iface")
-				enabled=$(uci -q get "seedex-router.@rule[$idx].enabled")
-				list_url=$(uci -q get "seedex-router.@rule[$idx].list_url")
-				list_path=$(uci -q get "seedex-router.@rule[$idx].list_path")
-
-				local state="[ ]"
-				[ "$enabled" = "1" ] && state="[*]"
-
-				local source=""
-				local domains ips clients dcount=0 icount=0 ccount=0
-				domains=$(uci -q get "seedex-router.@rule[$idx].domain" 2>/dev/null)
-				ips=$(uci -q get "seedex-router.@rule[$idx].ip" 2>/dev/null)
-				clients="$(uci -q get "seedex-router.@rule[$idx].client_mac" 2>/dev/null) $(uci -q get "seedex-router.@rule[$idx].client_ip" 2>/dev/null)"
-				if [ -n "$domains" ]; then
-					for _d in $domains; do dcount=$((dcount + 1)); done
-				fi
-				if [ -n "$ips" ]; then
-					for _i in $ips; do icount=$((icount + 1)); done
-				fi
-				for _c in $clients; do ccount=$((ccount + 1)); done
-
-				if [ "$ccount" -gt 0 ]; then
-					source="${ccount} client(s)"
-				elif [ "$dcount" -gt 0 ] || [ "$icount" -gt 0 ]; then
-					source="${dcount}d/${icount}ip"
-				fi
-				if [ -n "$list_url" ]; then
-					local url_short="$list_url"
-					[ ${#list_url} -gt 40 ] && url_short="$(echo "$list_url" | cut -c1-37)..."
-					source="${source:+${source} + }url: $url_short"
-				fi
-				if [ -n "$list_path" ]; then
-					source="${source:+${source} + }path: $list_path"
-				fi
-				[ -z "$source" ] && source="(empty)"
-
-				[ -z "$pin" ] || type="$pin"
-				printf "%s %-4s %-20s %-7s %s\n" "$state" "$idx" "${name:--}" "$type" "$source"
-				idx=$((idx + 1))
-			done
-			return 0
-		fi
-		local path
-		path=$(_section_at seedex-router rule rule "$idx" "router show") || exit $?
-
-		local rname enabled
-		rname=$(uci -q get "${path}.name")
-		enabled=$(uci -q get "${path}.enabled")
-		field "Name:" "${rname:-${path#*.}}"
-		field "State:" "$([ "$enabled" = "1" ] && echo "[*]" || echo "[ ]")"
-		section "Config:"
-
-		local rkey rval
-		uci -N -q show "$path" 2>/dev/null | while IFS='=' read -r rkey rval; do
-			rkey="${rkey##*.}"
-			case "$rkey" in
-			name | enabled) continue ;;
-			esac
-			echo "  ${rkey}=${rval}"
-		done
-		;;
-
-	add)
-		local name="$1"
-		[ -n "$name" ] || usage "sdx router add <name> type=direct|overlay|block [iface=<config>] [...]"
-		_reject_ctrl "$name"
-		shift
-		_delta_guard
-
-		local type="" iface_name="" list_url="" list_path="" list_refresh="" dns=""
-		local add_domains="" add_ips="" add_macs="" add_clients="" v
-
-		for arg in "$@"; do
-			case "$arg" in
-			type=*) type="${arg#*=}" ;;
-			iface=*) iface_name="${arg#*=}" ;;
-			domain=*) add_domains="${add_domains} $(printf '%s' "${arg#*=}" | tr ',' ' ')" ;;
-			ip=*) add_ips="${add_ips} $(printf '%s' "${arg#*=}" | tr ',' ' ')" ;;
-			client_mac=*)
-				for v in $(printf '%s' "${arg#*=}" | tr ',' ' '); do
-					_check_mac "$v"
-					add_macs="${add_macs} $(echo "$v" | tr 'A-F' 'a-f')"
-				done
-				;;
-			client_ip=*)
-				for v in $(printf '%s' "${arg#*=}" | tr ',' ' '); do
-					_check_client_ip "$v"
-					add_clients="${add_clients} $v"
-				done
-				;;
-			list_url=*) list_url="${arg#*=}" ;;
-			list_path=*) list_path="${arg#*=}" ;;
-			list_refresh=*) list_refresh="${arg#*=}" ;;
-			dns=*) dns="${arg#*=}" ;;
-			*)
-				die "unknown param: $arg"
-				;;
-			esac
-		done
-
-		[ -z "$add_macs$add_clients" ] || [ -z "$add_domains$add_ips$list_url$list_path" ] ||
-			die "a rule matches either clients (client_mac=, client_ip=) or destinations (domain=, ip=, list_*), not both"
-
-		[ -z "$iface_name" ] || {
-			_check_iface "$iface_name"
-			[ -z "$type" ] || [ "$type" = overlay ] || die "iface= pins the rule to a tunnel, so its type is overlay"
-			type=overlay
-		}
-		[ -n "$type" ] || die "type is required: direct, overlay or block"
-		case "$type" in
-		direct | overlay | block) ;;
-		*)
-			die "type must be 'direct', 'overlay' or 'block'"
+# Refuses malformed arguments of add and update before either writes:
+# <add|update> <signature> "$@".
+_rule_check_args() {
+	local mode="$1" sig="$2" arg key op value v bad
+	shift 2
+	for arg in "$@"; do
+		case "$mode:$arg" in
+		update:del-url | update:del-path | update:del-refresh) continue ;;
+		*:?*=*) ;;
+		*) usage_error "expected key=value, got '$arg'" "$sig" ;;
+		esac
+		key="${arg%%=*}"
+		value="${arg#*=}"
+		op=""
+		case "$mode:$key" in
+		update:add-* | update:del-*)
+			op="${key%%-*}"
+			key="${key#*-}"
 			;;
 		esac
-		[ "$type" != block ] || [ -z "$add_macs$add_clients" ] || die "block rules match destinations, not clients"
-
-		local sid existing
-		sid=$(_uci_sanitize_id "$name")
-
-		existing=$(uci -q get "seedex-router.${sid}.name" 2>/dev/null)
-		if [ -n "$existing" ]; then
-			die "rule '$existing' already occupies the UCI id '$sid'
-use 'sdx router update' to change it, or pick another name"
-		fi
-
-		uci set "seedex-router.${sid}=rule" || die "cannot create UCI section '$sid'"
-		uci set "seedex-router.${sid}.name=${name}"
-		uci set "seedex-router.${sid}.type=${type}"
-		uci set "seedex-router.${sid}.enabled=1"
-		_uci_set_if "seedex-router.${sid}" iface "$iface_name"
-		_uci_set_if "seedex-router.${sid}" list_url "$list_url"
-		_uci_set_if "seedex-router.${sid}" list_path "$list_path"
-		_uci_set_if "seedex-router.${sid}" list_refresh "$list_refresh"
-
-		for d in $add_domains; do
-			uci add_list "seedex-router.${sid}.domain=${d}"
-		done
-		for ip in $add_ips; do
-			uci add_list "seedex-router.${sid}.ip=${ip}"
-		done
-		for m in $add_macs; do
-			uci add_list "seedex-router.${sid}.client_mac=${m}"
-		done
-		for m in $add_clients; do
-			uci add_list "seedex-router.${sid}.client_ip=${m}"
-		done
-		[ -z "$dns" ] || {
-			_rule_dns_set "seedex-router.${sid}" "$dns"
-			_rule_dns_allowed "seedex-router.${sid}"
-		}
-
-		_delta_keep
-		log_debug "router: added rule '$name' (type=$type)"
-		echo "added rule '$name' (type=$type)"
-		;;
-
-	update)
-		local idx="$1"
-		shift
-		local path
-		path=$(_section_at seedex-router rule rule "$idx" "router update") || exit $?
-
-		[ $# -gt 0 ] || die "no actions specified"
-		_delta_guard
-		local changes=0
-		for arg in "$@"; do
-			case "$arg" in
-			domain=* | ip=* | client_mac=* | client_ip=*)
-				_rule_list "$path" "${arg%%=*}" set "${arg#*=}"
-				;;
-			add-domain=* | add-ip=* | add-client_mac=* | add-client_ip=*)
-				arg="${arg#add-}"
-				_rule_list "$path" "${arg%%=*}" add "${arg#*=}"
-				;;
-			del-domain=* | del-ip=* | del-client_mac=* | del-client_ip=*)
-				arg="${arg#del-}"
-				_rule_list "$path" "${arg%%=*}" del "${arg#*=}"
-				;;
-			name=*)
-				[ -n "${arg#*=}" ] || die "name= takes the new name of the rule"
-				_reject_ctrl "${arg#*=}"
-				[ "${arg#*=}" = "$(uci -q get "${path}.name")" ] ||
-					! _find_section_by_name seedex-router rule "${arg#*=}" >/dev/null ||
-					die "rule '${arg#*=}' already exists"
-				uci set "${path}.name=${arg#*=}"
-				echo "  name → ${arg#*=}"
-				changes=$((changes + 1))
-				;;
-			iface=*)
-				local newiface="${arg#*=}"
-				if [ -z "$newiface" ]; then
-					uci -q delete "${path}.iface"
-					echo "  iface → (none)"
-				else
-					_check_iface "$newiface"
-					uci set "${path}.iface=${newiface}"
-					echo "  iface → $newiface"
-					[ "$(uci -q get "${path}.type")" = overlay ] || {
-						uci set "${path}.type=overlay"
-						echo "  type → overlay"
-					}
-				fi
-				changes=$((changes + 1))
-				;;
-			type=*)
-				local newtype="${arg#*=}"
-				case "$newtype" in
-				direct | overlay | block) ;;
-				*)
-					die "type must be 'direct', 'overlay' or 'block'"
-					;;
-				esac
-				[ "$newtype" != block ] || [ -z "$(uci -q get "${path}.client_mac")$(uci -q get "${path}.client_ip")" ] ||
-					die "block rules match destinations, not clients"
-				[ "$newtype" = overlay ] || [ -z "$(uci -q get "${path}.iface")" ] ||
-					die "the rule is pinned to '$(uci -q get "${path}.iface")' — clear it with iface= first"
-				uci set "${path}.type=${newtype}"
-				echo "  type → $newtype"
-				changes=$((changes + 1))
-				;;
-			list_url=*)
-				_rule_kind_allows "$path" destinations
-				uci set "${path}.list_url=${arg#*=}"
-				echo "  list_url → ${arg#*=}"
-				changes=$((changes + 1))
-				;;
-			list_path=*)
-				_rule_kind_allows "$path" destinations
-				uci set "${path}.list_path=${arg#*=}"
-				echo "  list_path → ${arg#*=}"
-				changes=$((changes + 1))
-				;;
-			list_refresh=*)
-				uci set "${path}.list_refresh=${arg#*=}"
-				echo "  list_refresh → ${arg#*=}"
-				changes=$((changes + 1))
-				;;
-			dns=*)
-				_rule_dns_set "$path" "${arg#*=}"
-				echo "  dns → ${arg#*=}"
-				changes=$((changes + 1))
-				;;
-			list-url=*)
-				_rule_kind_allows "$path" destinations
-				uci set "${path}.list_url=${arg#*=}"
-				echo "  list_url → ${arg#*=}"
-				changes=$((changes + 1))
-				;;
-			del-url)
-				if uci -q get "${path}.list_url" >/dev/null 2>&1; then
-					uci delete "${path}.list_url" 2>/dev/null
-					echo "  - list_url"
-					changes=$((changes + 1))
-				fi
-				;;
-			list-path=*)
-				_rule_kind_allows "$path" destinations
-				uci set "${path}.list_path=${arg#*=}"
-				echo "  list_path → ${arg#*=}"
-				changes=$((changes + 1))
-				;;
-			del-path)
-				if uci -q get "${path}.list_path" >/dev/null 2>&1; then
-					uci delete "${path}.list_path" 2>/dev/null
-					echo "  - list_path"
-					changes=$((changes + 1))
-				fi
-				;;
-			list-refresh=*)
-				uci set "${path}.list_refresh=${arg#*=}"
-				echo "  list_refresh → ${arg#*=}"
-				changes=$((changes + 1))
-				;;
-			del-refresh)
-				if uci -q get "${path}.list_refresh" >/dev/null 2>&1; then
-					uci delete "${path}.list_refresh" 2>/dev/null
-					echo "  - list_refresh"
-					changes=$((changes + 1))
-				fi
-				;;
-			*)
-				die "unknown action: $arg"
-				;;
+		bad=""
+		case "$mode:$op:$key" in
+		*::domain | *::ip | *::iface | *::list_url | *::list_path | *::list_refresh) ;;
+		update:?*:domain | update:?*:ip) ;;
+		*::type)
+			case "$value" in
+			direct | overlay | block) ;;
+			*) bad="type must be direct, overlay or block, got '$value'" ;;
 			esac
-		done
+			;;
+		*::client_mac | update:?*:client_mac)
+			for v in $(printf '%s' "$value" | tr ',' ' '); do
+				bad=$(_bad_mac "$v") && break
+			done
+			;;
+		*::client_ip | update:?*:client_ip)
+			for v in $(printf '%s' "$value" | tr ',' ' '); do
+				bad=$(_bad_client_ip "$v") && break
+			done
+			;;
+		*::dns)
+			[ -n "$value" ] || bad="dns= takes server addresses or default"
+			[ "$value" = default ] || for v in $(printf '%s' "$value" | tr ',' ' '); do
+				[ -z "$bad" ] && bad=$(_bad_dns "$v") && break
+			done
+			;;
+		update::name)
+			[ -n "$value" ] || bad="name= takes the new name of the rule"
+			! _has_ctrl "$value" || bad="a name must not contain tabs or line breaks"
+			;;
+		*) bad="unknown key '${arg%%=*}'" ;;
+		esac
+		[ -z "$bad" ] || usage_error "$bad" "$sig"
+	done
+}
 
-		_rule_dns_allowed "$path"
-		_delta_keep
-		if [ "$changes" -gt 0 ]; then
-			log_debug "router: updated rule #$idx ($changes change(s))"
-			echo "rule #$idx updated ($changes change(s))"
+_show_one() {
+	local path="$1" name enabled key value
+	name=$(uci -q get "${path}.name")
+	enabled=$(uci -q get "${path}.enabled")
+	field "Name:" "${name:-unnamed}"
+	field "State:" "$([ "$enabled" = "1" ] && echo "[*]" || echo "[ ]")"
+	section "Config:"
+
+	uci -N -q show "$path" 2>/dev/null | while IFS='=' read -r key value; do
+		key="${key#"$path"}"
+		case "$key" in
+		"" | .name | .enabled) continue ;;
+		esac
+		echo "  ${key#.}=${value}"
+	done
+}
+
+_show_list() {
+	local idx=0 name type enabled list_url list_path pin state source domains ips clients v
+	local dcount icount ccount
+	uci -q get "seedex-router.@rule[0]" >/dev/null 2>&1 || {
+		echo "no router rules"
+		return 0
+	}
+	printf "    %-20s %-7s %s\n" "NAME" "TYPE" "SOURCE"
+	while uci -q get "seedex-router.@rule[$idx]" >/dev/null 2>&1; do
+		name=$(uci -q get "seedex-router.@rule[$idx].name")
+		type=$(uci -q get "seedex-router.@rule[$idx].type")
+		pin=$(uci -q get "seedex-router.@rule[$idx].iface")
+		enabled=$(uci -q get "seedex-router.@rule[$idx].enabled")
+		list_url=$(uci -q get "seedex-router.@rule[$idx].list_url")
+		list_path=$(uci -q get "seedex-router.@rule[$idx].list_path")
+		domains=$(uci -q get "seedex-router.@rule[$idx].domain")
+		ips=$(uci -q get "seedex-router.@rule[$idx].ip")
+		clients="$(uci -q get "seedex-router.@rule[$idx].client_mac") $(uci -q get "seedex-router.@rule[$idx].client_ip")"
+		idx=$((idx + 1))
+
+		state="[ ]"
+		[ "$enabled" = "1" ] && state="[*]"
+		dcount=0 icount=0 ccount=0
+		for v in $domains; do dcount=$((dcount + 1)); done
+		for v in $ips; do icount=$((icount + 1)); done
+		for v in $clients; do ccount=$((ccount + 1)); done
+
+		source=""
+		if [ "$ccount" -gt 0 ]; then
+			source="${ccount} client(s)"
+		elif [ "$dcount" -gt 0 ] || [ "$icount" -gt 0 ]; then
+			source="${dcount}d/${icount}ip"
 		fi
-		;;
+		if [ -n "$list_url" ]; then
+			[ ${#list_url} -le 40 ] || list_url="$(echo "$list_url" | cut -c1-37)..."
+			source="${source:+${source} + }url: $list_url"
+		fi
+		[ -z "$list_path" ] || source="${source:+${source} + }path: $list_path"
 
-	enable)
-		_section_set_enabled seedex-router rule rule "router enable" 1 "$@"
-		;;
+		[ -z "$pin" ] || type="$pin"
+		printf "%s %-20s %-7s %s\n" "$state" "${name:-unnamed}" "$type" "${source:-(empty)}"
+	done
+}
 
-	disable)
-		_section_set_enabled seedex-router rule rule "router disable" 0 "$@"
-		;;
-
-	remove)
-		_section_remove seedex-router rule rule "router remove" "$@"
-		;;
-
+_rule_add() {
+	local name="${1:-}" sig="sdx router add <name> type=<type> [key=value …]" arg v sid existing
+	local type="" iface_name="" list_url="" list_path="" list_refresh="" dns=""
+	local add_domains="" add_ips="" add_macs="" add_clients=""
+	case "$name" in
+	"") usage_error "missing name" "$sig" ;;
+	-*) usage_error "unknown option '$name'" "$sig" ;;
 	esac
+	! _has_ctrl "$name" || usage_error "a name must not contain tabs or line breaks" "$sig"
+	shift
+	_rule_check_args add "$sig" "$@"
+
+	for arg in "$@"; do
+		v="${arg#*=}"
+		case "$arg" in
+		type=*) type="$v" ;;
+		iface=*) iface_name="$v" ;;
+		domain=*) add_domains="${add_domains} $(printf '%s' "$v" | tr ',' ' ')" ;;
+		ip=*) add_ips="${add_ips} $(printf '%s' "$v" | tr ',' ' ')" ;;
+		client_mac=*) add_macs="${add_macs} $(printf '%s' "$v" | tr ',A-F' ' a-f')" ;;
+		client_ip=*) add_clients="${add_clients} $(printf '%s' "$v" | tr ',' ' ')" ;;
+		list_url=*) list_url="$v" ;;
+		list_path=*) list_path="$v" ;;
+		list_refresh=*) list_refresh="$v" ;;
+		dns=*) dns="$v" ;;
+		esac
+	done
+	[ -n "$type$iface_name" ] || usage_error "missing type" "$sig"
+
+	_delta_guard
+	[ -z "$add_macs$add_clients" ] || [ -z "$add_domains$add_ips$list_url$list_path" ] ||
+		die "a rule matches either clients (client_mac=, client_ip=) or destinations (domain=, ip=, list_*), not both"
+
+	[ -z "$iface_name" ] || {
+		_check_iface "$iface_name"
+		[ -z "$type" ] || [ "$type" = overlay ] || die "iface= pins the rule to a tunnel, so its type is overlay"
+		type=overlay
+	}
+	[ "$type" != block ] || [ -z "$add_macs$add_clients" ] || die "block rules match destinations, not clients"
+
+	! _find_section_by_name seedex-router rule "$name" >/dev/null || die "rule '$name' already exists"
+	sid=$(_uci_sanitize_id "$name")
+	existing=$(uci -q get "seedex-router.${sid}.name" 2>/dev/null)
+	[ -z "$existing" ] || die "rule name '$name' is too close to the existing rule '$existing'"
+
+	uci set "seedex-router.${sid}=rule" || die "cannot add rule '$name'"
+	uci set "seedex-router.${sid}.name=${name}"
+	uci set "seedex-router.${sid}.type=${type}"
+	uci set "seedex-router.${sid}.enabled=1"
+	_uci_set_if "seedex-router.${sid}" iface "$iface_name"
+	_uci_set_if "seedex-router.${sid}" list_url "$list_url"
+	_uci_set_if "seedex-router.${sid}" list_path "$list_path"
+	_uci_set_if "seedex-router.${sid}" list_refresh "$list_refresh"
+
+	for v in $add_domains; do
+		uci add_list "seedex-router.${sid}.domain=${v}"
+	done
+	for v in $add_ips; do
+		uci add_list "seedex-router.${sid}.ip=${v}"
+	done
+	for v in $add_macs; do
+		uci add_list "seedex-router.${sid}.client_mac=${v}"
+	done
+	for v in $add_clients; do
+		uci add_list "seedex-router.${sid}.client_ip=${v}"
+	done
+	[ -z "$dns" ] || {
+		_rule_dns_set "seedex-router.${sid}" "$dns"
+		_rule_dns_allowed "seedex-router.${sid}"
+	}
+
+	_delta_keep
+	echo "added rule '$name' ($type)"
+}
+
+_rule_update() {
+	local ref="${1:-}" sig="sdx router update <name> key=value …" path arg key value op keys=""
+	[ $# -eq 0 ] || shift
+	case "$ref" in
+	"") usage_error "missing name" "$sig" ;;
+	esac
+	[ $# -gt 0 ] || usage_error "missing key=value" "$sig"
+	_rule_check_args update "$sig" "$@"
+	path=$(_sections_at seedex-router rule "$sig" "$ref") || exit $?
+
+	_delta_guard
+	for arg in "$@"; do
+		key="${arg%%=*}"
+		value="${arg#*=}"
+		case "$key" in
+		domain | ip | client_mac | client_ip) _rule_list "$path" "$key" set "$value" ;;
+		add-* | del-domain | del-ip | del-client_mac | del-client_ip)
+			op="${key%%-*}"
+			key="${key#*-}"
+			_rule_list "$path" "$key" "$op" "$value"
+			;;
+		name)
+			[ "$value" = "$ref" ] ||
+				! _find_section_by_name seedex-router rule "$value" >/dev/null ||
+				die "rule '$value' already exists"
+			uci set "${path}.name=${value}"
+			;;
+		iface)
+			if [ -z "$value" ]; then
+				uci -q delete "${path}.iface"
+			else
+				_check_iface "$value"
+				uci set "${path}.iface=${value}"
+				[ "$(uci -q get "${path}.type")" = overlay ] || uci set "${path}.type=overlay"
+			fi
+			;;
+		type)
+			[ "$value" != block ] || [ -z "$(uci -q get "${path}.client_mac")$(uci -q get "${path}.client_ip")" ] ||
+				die "block rules match destinations, not clients"
+			[ "$value" = overlay ] || [ -z "$(uci -q get "${path}.iface")" ] ||
+				die "rule '$ref' is pinned to '$(uci -q get "${path}.iface")', clear it with iface= first"
+			uci set "${path}.type=${value}"
+			;;
+		list_url | list_path)
+			_rule_kind_allows "$path" destinations
+			uci set "${path}.${key}=${value}"
+			;;
+		list_refresh) uci set "${path}.list_refresh=${value}" ;;
+		dns) _rule_dns_set "$path" "$value" ;;
+		del-url | del-path | del-refresh)
+			key="list_${key#del-}"
+			uci -q delete "${path}.${key}"
+			;;
+		esac
+		case ", $keys, " in
+		*", $key, "*) ;;
+		*) keys="${keys:+$keys, }$key" ;;
+		esac
+	done
+
+	_rule_dns_allowed "$path"
+	_delta_keep
+	echo "updated rule '$(uci -q get "${path}.name")' ($keys)"
 }
 
 svc_export() {
@@ -547,22 +458,22 @@ _import_check() {
 		id = $1; sub(/^[^ ]* /, "")
 		names[id] = names[id] (cnt[id]++ ? ", " : "") q $0 q
 	} END { for (id in cnt) if (cnt[id] > 1) print names[id] }')
-	[ -z "$bad" ] || die "these rule names map to one UCI id, rename all but one: $bad"
+	[ -z "$bad" ] || die "these rule names are too close to each other, rename all but one: $bad"
 	for v in $(jq -r '.[]? | .client_mac[]?' "$file"); do
-		_check_mac "$v"
+		! bad=$(_bad_mac "$v") || die "$bad"
 	done
 	for v in $(jq -r '.[]? | .client_ip[]?' "$file"); do
-		_check_client_ip "$v"
+		! bad=$(_bad_client_ip "$v") || die "$bad"
 	done
 	for v in $(jq -r '.[]? | .dns[]?' "$file"); do
-		_check_dns "$v"
+		! bad=$(_bad_dns "$v") || die "$bad"
 	done
 	while IFS= read -r name; do
 		[ -n "$name" ] || continue
 		sid=$(_uci_sanitize_id "$name")
 		existing=$(uci -q get "${SVC_ID}.${sid}.name")
 		[ -z "$existing" ] || [ "$existing" = "$name" ] ||
-			die "rule '$name' collides with the existing rule '$existing' (both are UCI id '$sid')"
+			die "rule name '$name' is too close to the existing rule '$existing'"
 	done <<EOF
 $(jq -r '.[]? | .name' "$file")
 EOF
@@ -693,7 +604,7 @@ svc_status() {
 		for _ in $clients; do n=$((n + 1)); done
 		[ "$n" -eq 0 ] || src="$n clients"
 		printf '    %s %-18s %-16s %s\n' "$(seedex_mark "$([ "$enabled" = 1 ] && echo 1 || echo 0)")" \
-			"${name:-#$idx}" "$type" "$src"
+			"${name:-unnamed}" "$type" "$src"
 		idx=$((idx + 1))
 	done
 	[ "$named" = 0 ] || seedex_service_up dns || {
@@ -703,22 +614,26 @@ svc_status() {
 }
 
 svc_help() {
+	help_control
 	cat <<EOF
-start	Start the service
-stop	Stop the service
-restart	Restart the service
-show [#|name ...]	List entries, or show some	List rules, or show the named ones with all their fields
-add <name> k=v ...	Add a rule	Add a rule: type=direct|overlay|block, then domain=a,b ip= list_url= list_path= or client_mac= client_ip=; iface=<config> sends it through that tunnel; dns=a,b resolves its domains there
-update <#|name> k=v ...	Modify an entry	Modify a rule: type= name= iface= dns=a,b|default list_*=; lists: domain=a,b replaces, add-domain= adds, del-domain= removes (same for ip, client_mac, client_ip)
-enable [#|name ...]	Enable the service or entries	Enable the service, or the named rules
-disable [#|name ...]	Disable the service or entries	Disable the service (also at boot), or the named rules
-remove <#|name ...>	Remove entries	Remove rules
-config	Manage service settings	Show service settings, or get <key>, set k=v ...
-changes	Show pending UCI changes
-apply	Save pending changes and restart
-revert	Revert pending UCI changes
-export	Print the configuration; restore it with 'sdx import'
-reset	Drop every entry and its stored data
+enable [<name> …]	Enable the service, or the named rules
+disable [<name> …]	Disable the service, at boot too, or the named rules
+show [<name> …]	List rules, or show the named ones
+add <name> type=<type> [key=value …]	Add a rule: type is direct, overlay or block.
+	What it matches: domain=a,b ip= list_url= list_path=
+	list_refresh=, or client_mac= client_ip=.
+	iface=<config> sends it through that tunnel,
+	dns=a,b resolves its domains there
+update <name> key=value …	Change a rule: name= type= iface= list_*=,
+	dns=a,b|default, del-url del-path del-refresh.
+	domain=a,b replaces a list, add-domain= adds to it,
+	del-domain= removes; so do ip, client_mac, client_ip
+remove <name> …	Remove rules
+EOF
+	help_settings
+	cat <<EOF
+export	Print the rules; 'sdx import' takes them back
+reset	Stop the service and drop every rule
 EOF
 }
 
@@ -731,20 +646,13 @@ svc_dispatch() {
 		if [ $# -eq 0 ]; then
 			"svc_$action"
 		else
-			_router_entry "$action" "$@"
+			_section_set_enabled "$SVC_ID" "$SVC_SECTION" "$action" "$@"
 		fi
 		;;
-	show | add | update | remove) _router_entry "$action" "$@" ;;
-	start) svc_start ;;
-	status) svc_status ;;
-	stop) svc_stop ;;
-	restart) svc_restart ;;
-	changes) svc_changes ;;
-	apply) svc_apply reload ;;
-	revert) svc_revert ;;
-	config) svc_config "$@" ;;
-	export) svc_export ;;
-	reset) svc_reset ;;
-	*) return 127 ;;
+	show) svc_show "$@" ;;
+	add) _rule_add "$@" ;;
+	update) _rule_update "$@" ;;
+	remove) _section_remove "$SVC_ID" "$SVC_SECTION" "$@" ;;
+	*) svc_common "$action" "$@" ;;
 	esac
 }

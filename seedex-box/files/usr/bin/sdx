@@ -6,7 +6,6 @@ seedex_uci_pending
 
 SERVICES="seedex-router seedex-vpn seedex-proxy seedex-dns"
 SEEDEX_SERVICES="router vpn proxy dns"
-SEEDEX_SVC_REQUIRED="config show add update enable disable remove"
 
 _lib() {
 	local path="/usr/lib/seedex/${1}.sh"
@@ -32,20 +31,36 @@ _svc_help() {
 	# shellcheck disable=SC1090
 	(
 		. "$(_lib "$1")"
-		svc_help
+		echo "usage: sdx $1 [<action> [<args> …]]"
+		echo
+		echo "${SVC_ENTRIES:+Entries: $SVC_ENTRIES. }$SVC_EFFECT"
+		echo
+		{
+			printf "status\tShow %s status (also 'sdx %s' without arguments)\n" "$(_svc_label "$1")" "$1"
+			svc_help
+			printf '{help|-h|--help}\tShow this help\n'
+		} | help_rows
 	)
 }
 
-_svc_actions() {
-	# shellcheck disable=SC1090
-	(
-		. "$(_lib "$1")"
-		printf '%s\n' "$SVC_ACTIONS"
-	)
+_svc_label() {
+	case "$1" in
+	router) echo "Router" ;;
+	vpn) echo "VPN" ;;
+	proxy) echo "Proxy" ;;
+	dns) echo "DNS" ;;
+	link) echo "Link" ;;
+	esac
 }
 
 _svc_has() {
-	case " $(_svc_actions "$1") " in
+	local actions
+	# shellcheck disable=SC1090
+	actions=$(
+		. "$(_lib "$1")"
+		printf '%s\n' "$SVC_ACTIONS"
+	)
+	case " $actions " in
 	*" $2 "*) return 0 ;;
 	esac
 	return 1
@@ -53,45 +68,55 @@ _svc_has() {
 
 SVC_NOOP=3
 
-_fan_out() {
-	local action="$1"
-	shift
-	local svc rc ran=0 did=0 status=0
-
-	for svc in $SEEDEX_SERVICES; do
-		_svc_has "$svc" "$action" || continue
-		ran=1
-		case "$action" in
-		start | restart)
-			seedex_service_enabled "$svc" || {
-				echo "$svc is disabled, skipping"
-				did=1
-				continue
-			}
-			;;
-		esac
-		_svc "$svc" "$action" "$@"
-		rc=$?
-		case "$rc" in
-		0) did=1 ;;
-		"$SVC_NOOP") ;;
-		*) status=$rc ;;
-		esac
-	done
-
-	[ "$ran" = 1 ] || {
-		printf 'unknown action: %s\n\n' "$action" >&2
-		cmd_help >&2
-		exit 2
-	}
-	[ "$did" = 1 ] || [ "$status" != 0 ] || {
-		echo "nothing to do"
-		return 1
-	}
-	return "$status"
+_noop_message() {
+	case "$1" in
+	changes) echo "no pending changes" ;;
+	*) echo "nothing to $1" ;;
+	esac
 }
 
-cmd_version() {
+cmd_service() {
+	local svc="$1" action="${2:-status}" rc
+	shift
+	[ $# -eq 0 ] || shift
+	case "$action" in
+	help | -h | --help)
+		no_args "sdx $svc help" "$@"
+		_svc_help "$svc"
+		return
+		;;
+	esac
+	_svc_has "$svc" "$action" ||
+		usage_error "unknown action '$action'" "sdx $svc <action> [<args> …]"
+	_svc "$svc" "$action" "$@"
+	rc=$?
+	case "$action:$rc" in
+	changes:"$SVC_NOOP" | apply:"$SVC_NOOP" | revert:"$SVC_NOOP")
+		_noop_message "$action"
+		return 0
+		;;
+	esac
+	return "$rc"
+}
+
+# changes, apply and revert over every service that has pending changes.
+_pending_all() {
+	local action="$1" order="$SEEDEX_SERVICES" svc did=0 failed=""
+	# The tunnels come up before the router that steers into them.
+	[ "$action" != apply ] || order="dns vpn proxy router"
+	for svc in $order; do
+		_svc "$svc" "$action"
+		case $? in
+		0) did=1 ;;
+		"$SVC_NOOP") ;;
+		*) failed="$failed $svc" ;;
+		esac
+	done
+	[ -z "$failed" ] || die "$action failed for:$failed"
+	[ "$did" = 1 ] || _noop_message "$action"
+}
+
+_version() {
 	local version
 	if command -v apk >/dev/null 2>&1; then
 		version=$(apk list -I seedex-box 2>/dev/null | sed -n 's/^seedex-box-\([^ ]*\).*/\1/p')
@@ -112,7 +137,7 @@ cmd_status() {
 	local active_name
 	active_name=$(seedex_iface_name "$active_iface")
 
-	echo "seedex v$(cmd_version)"
+	echo "seedex v$(_version)"
 	echo
 
 	section "Uplink:"
@@ -256,25 +281,22 @@ a sing-box .json, a router rules .json, or proxy links, plain or base64"
 }
 
 cmd_import() {
-	local path tmp rc
+	local path="" tmp rc sig="sdx import [--force] <source>"
 	SEEDEX_IMPORT_FORCE=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
-		-f | --force)
-			SEEDEX_IMPORT_FORCE=1
-			shift
+		-f | --force) SEEDEX_IMPORT_FORCE=1 ;;
+		"") usage_error "missing source" "$sig" ;;
+		-*) usage_error "unknown option '$1'" "$sig" ;;
+		*)
+			[ -z "$path" ] || usage_error "unexpected argument '$1'" "$sig"
+			path="$1"
 			;;
-		--)
-			shift
-			break
-			;;
-		-*) usage "sdx import [--force] <file|directory|link|url>" ;;
-		*) break ;;
 		esac
+		shift
 	done
+	[ -n "$path" ] || usage_error "missing source" "$sig"
 	export SEEDEX_IMPORT_FORCE
-	path="$1"
-	[ -n "$path" ] || usage "sdx import [--force] <file|directory|link|url>"
 
 	case "$path" in
 	http://* | https://*)
@@ -331,20 +353,6 @@ cmd_import() {
 	[ "$failed" -eq 0 ] || exit 1
 }
 
-cmd_apply() {
-	local svc did=0 failed=""
-	for svc in dns vpn proxy router; do
-		_svc "$svc" apply
-		case $? in
-		0) did=1 ;;
-		"$SVC_NOOP") ;;
-		*) failed="$failed $svc" ;;
-		esac
-	done
-	[ -z "$failed" ] || die "apply failed for:$failed"
-	[ "$did" = 1 ] || echo "nothing to apply"
-}
-
 _config_ref() {
 	local owners
 	owners=$(seedex_config_priorities | awk -v n="$1" '$2 == n { print $1 }')
@@ -379,7 +387,13 @@ _config_commit() {
 }
 
 cmd_priority() {
-	local name="${1:-}" value="${2:-}"
+	local name="${1:-}" value="${2:-}" sig="sdx priority [<config> [<number>]]"
+	[ $# -le 2 ] || usage_error "unexpected argument '$3'" "$sig"
+	if [ $# -eq 2 ]; then
+		case "${value#-}" in
+		"" | *[!0-9]*) usage_error "priority must be a whole number, got '$value'" "$sig" ;;
+		esac
+	fi
 	if [ -z "$name" ]; then
 		seedex_config_priorities | sort -k3,3nr -k2,2 | awk '
 			BEGIN { printf "%-24s %-6s %s\n", "Config", "Type", "Priority" }
@@ -392,9 +406,6 @@ cmd_priority() {
 		printf '%s: priority %s\n' "$name" "$(uci -q get "$CONFIG.$SID.priority" || echo 0)"
 		return 0
 	fi
-	case "${value#-}" in
-	"" | *[!0-9]*) die "priority must be a whole number, got: $value" ;;
-	esac
 	_config_saved "$name"
 	_config_commit priority "$value"
 	seedex_watchdog_wake
@@ -402,9 +413,10 @@ cmd_priority() {
 }
 
 cmd_reserve() {
-	local flag="$1" name iface
+	local flag="$1" name iface verb=reserve
 	shift
-	[ $# -gt 0 ] || usage "sdx reserve|unreserve <config> ..."
+	[ "$flag" = 1 ] || verb=unreserve
+	[ $# -gt 0 ] || usage_error "missing config" "sdx $verb <config> …"
 	for name in "$@"; do
 		_config_ref "$name"
 		_config_saved "$name"
@@ -425,150 +437,83 @@ cmd_reserve() {
 }
 
 cmd_help() {
-	echo "Usage: sdx [<service>]                      Status of the box, or of one service"
-	echo "       sdx <service> <action> [options]     service: router, vpn, proxy, dns"
-	echo "       sdx <action> [options]               every service that has the action"
+	cat <<'EOF'
+usage: sdx [<service>]
+       sdx <service> <action> [<args> …]
+       sdx <global> [<args> …]
+
+Services: router, vpn, proxy, dns, link. See 'sdx <service> help' for service actions.
+
+Global commands:
+EOF
+	help_rows <<'EOF'
+status	Show the status of the box (also 'sdx' without arguments)
+start	Start every enabled service
+stop	Stop every service
+restart	Restart every enabled service
+import [--force] <source>	Import a config file, a directory of them, a proxy link
+	or a subscription address; --force replaces entries of
+	the same name
+changes	Show pending changes of every service
+apply	Save pending changes and restart the services they touch
+revert	Drop pending changes
+priority [<config> [<number>]]	Show or set the priority of a vpn or proxy config:
+	higher wins, 0 by default
+reserve <config> …	Keep vpn or proxy configs for pinned rules only
+unreserve <config> …	Return them to the overlay
+logs [-f]	Show the log of every service, -f follows it;
+	'logread' filters it in detail
+{version|--version|-V}	Show the version
+{help|-h|--help}	Show this help
+EOF
 	echo
-	section "Service:"
-	echo "  start | stop | restart        Control the service now"
-	echo "  enable | disable              Keep the service on or off across reboots"
-	echo "  config                        Service settings, or get <key>, set k=v ..."
-	echo "  changes | apply | revert      Pending changes: show, save and restart, drop"
-	echo
-	section "Entries (rules in router, configs in vpn and proxy):"
-	echo "  show [#|name ...]             List entries, or show some"
-	echo "  add <name> k=v ...            Add a rule; vpn and proxy take files via 'sdx import'"
-	echo "  update <#|name> k=v ...       Modify a rule"
-	echo "  enable | disable <#|name ...> Toggle entries (without one: the service)"
-	echo "  remove <#|name ...>           Remove entries"
-	echo "  export                        Print the entries for 'sdx import'"
-	echo "  reset                         Drop every entry and its stored data"
-	echo
-	section "Box:"
-	echo "  link add <name> <url> <token> <fingerprint>"
-	echo "                                Pair with a server running seedex-agent"
-	echo "  link remove <name>            Unpair and drop the configs it delivered"
-	echo "  link show <name>              List the configs the server offers"
-	echo "  link select <name> [<config> ... | --all | --none]"
-	echo "                                Choose which of them to import (a menu without names)"
-	echo "  link sync [<name>]            Pull configs now (cron does it every 30 minutes)"
-	echo "  link disable <name>           Pause sync and drop the configs it delivered"
-	echo "  link enable <name>            Resume sync and pull the selected configs now"
-	echo "  link <name> [<command> ...]   Run the server's sdx: status, vpn add, proxy add ..."
-	echo "  import [--force] <path|link|url>"
-	echo "                                Import a config file, a directory of them, a proxy link,"
-	echo "                                or a subscription address; --force replaces entries"
-	echo "                                of the same name, pending until 'sdx apply'"
-	echo "  priority [<config> [<number>]]"
-	echo "                                Tunnel priority of a vpn or proxy config: higher wins,"
-	echo "                                0 by default"
-	echo "  reserve | unreserve <config> ..."
-	echo "                                Keep vpn or proxy configs for pinned rules only"
-	echo "  logs                          Show seedex logs (passes args to logread)"
-	echo "  version                       Show version"
-	echo "  help                          This text"
-	echo
-	echo "Changes to entries made by add, update, enable, disable, remove, import and"
-	echo "config are pending until 'sdx apply', which saves them and restarts the"
-	echo "service; 'sdx revert' drops them. priority, reserve and unreserve act at"
-	echo "once, as do enable and disable without an entry."
+	echo "Entry and settings changes, imports included, wait for 'sdx apply'. priority,"
+	echo "reserve, unreserve, reset and service control take effect immediately."
 }
 
-cmd_svc_help() {
-	echo "Usage: sdx $1 <action> [options]"
-	echo
-	_svc_help "$1" | awk -F'\t' '{ printf "  %-29s %s\n", $1, ($3 != "" ? $3 : $2) }'
-}
+COMMAND="${1:-status}"
+[ $# -eq 0 ] || shift
 
-SVC=""
-case "${1:-}" in
-router | vpn | proxy | dns)
-	SVC="$1"
-	shift
+case "$COMMAND" in
+router | vpn | proxy | dns | link)
+	cmd_service "$COMMAND" "$@"
 	;;
-esac
-
-if [ -n "$SVC" ]; then
-	case "${1:-}" in
-	help | -h | --help)
-		cmd_svc_help "$SVC"
-		exit 0
-		;;
-	"")
-		_svc "$SVC" status
-		exit $?
-		;;
-	esac
-
-	ACTION="$1"
-	shift
-	_svc_has "$SVC" "$ACTION" || {
-		printf '%s has no action %s\n\n' "$SVC" "$ACTION" >&2
-		cmd_svc_help "$SVC" >&2
-		exit 2
-	}
-	_svc "$SVC" "$ACTION" "$@"
-	rc=$?
-	[ "$rc" != "$SVC_NOOP" ] || {
-		echo "nothing to do"
-		rc=1
-	}
-	exit "$rc"
-fi
-
-case "${1:-}" in
-"")
+status)
+	no_args "sdx status" "$@"
 	cmd_status
 	;;
+start | stop | restart)
+	no_args "sdx $COMMAND" "$@"
+	/etc/init.d/seedex "$COMMAND"
+	;;
+changes | apply | revert)
+	no_args "sdx $COMMAND" "$@"
+	_pending_all "$COMMAND"
+	;;
 import)
-	shift
 	cmd_import "$@"
 	;;
-link)
-	shift
-	# shellcheck source=files/usr/lib/seedex/link.sh
-	. /usr/lib/seedex/link.sh
-	cmd_link "$@"
-	;;
-logs)
-	shift
-	cmd_logs "$@"
-	;;
-version)
-	cmd_version
-	;;
-help | -h | --help)
-	cmd_help
-	;;
-start | stop | restart)
-	/etc/init.d/seedex "$1"
-	;;
-apply)
-	cmd_apply
-	;;
 priority)
-	shift
 	cmd_priority "$@"
 	;;
 reserve)
-	shift
 	cmd_reserve 1 "$@"
 	;;
 unreserve)
-	shift
 	cmd_reserve 0 "$@"
 	;;
+logs)
+	cmd_logs "$@"
+	;;
+version | --version | -V)
+	no_args "sdx version" "$@"
+	echo "sdx $(_version)"
+	;;
+help | -h | --help)
+	no_args "sdx help" "$@"
+	cmd_help
+	;;
 *)
-	ACTION="$1"
-	shift
-	case " $SEEDEX_SVC_REQUIRED " in
-	*" $ACTION "*)
-		usage_block "sdx <svc> $ACTION [options]" \
-			"<svc> is one of: $(echo "$SEEDEX_SERVICES" | tr ' ' '|')" \
-			"" \
-			"'$ACTION' acts on one service, so the service is required."
-		;;
-	esac
-	_fan_out "$ACTION" "$@"
+	usage_error "unknown action '$COMMAND'" "sdx <service> <action> [<args> …]"
 	;;
 esac

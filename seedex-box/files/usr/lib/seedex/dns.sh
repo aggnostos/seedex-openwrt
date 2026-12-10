@@ -4,7 +4,7 @@ SVC_NAME="dns"
 . /usr/lib/seedex/service.sh
 SVC_CONFIG_KEYS="upstream resolver intercept max_ttl"
 
-SVC_ACTIONS="start stop restart enable disable config changes apply revert"
+SVC_ACTIONS="status start stop restart enable disable config changes apply revert"
 
 svc_status() {
 	local upstream resolver intercept max_ttl
@@ -26,34 +26,12 @@ svc_status() {
 }
 
 svc_help() {
-	cat <<EOH
-start	Start the service
-stop	Stop the service
-restart	Restart the service
+	help_control
+	cat <<EOF
 enable	Enable the service
-disable	Disable the service (also at boot)
-config	Manage service settings	Show service settings, or get <key>, set k=v ...
-changes	Show pending UCI changes
-apply	Save pending changes and restart
-revert	Revert pending UCI changes
-EOH
+disable	Disable the service, at boot too
+EOF
+	help_settings
 }
 
-svc_dispatch() {
-	local action="$1"
-	shift
-
-	case "$action" in
-	start) svc_start ;;
-	status) svc_status ;;
-	stop) svc_stop ;;
-	restart) svc_restart ;;
-	changes) svc_changes ;;
-	apply) svc_apply ;;
-	revert) svc_revert ;;
-	enable) svc_enable ;;
-	disable) svc_disable ;;
-	config) svc_config "$@" ;;
-	*) return 127 ;;
-	esac
-}
+svc_dispatch() { svc_common "$@"; }
