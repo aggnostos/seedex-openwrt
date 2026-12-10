@@ -188,14 +188,23 @@ _export_configs() {
 # Answers whether an import may replace the config that already carries this
 # name: only with --force, never behind a link's back.
 _import_may_replace() {
-	local config="$1" sid="$2" name="$3" svc="$4" owner
+	local config="$1" sid="$2" name="$3" owner
 	if [ "${SEEDEX_IMPORT_FORCE:-0}" != 1 ]; then
-		die "config name '$name' is already used
-replace it with 'sdx import --force', remove it with 'sdx $svc remove $name', or rename the file"
+		die_hint "config '$name' already exists" "sdx import --force replaces it"
 	fi
 	owner=$(uci -q get "${config}.${sid}.link" 2>/dev/null)
-	[ -z "$owner" ] || die "config '$name' is managed by link '$owner'
-the next sync would overwrite your file; change it on the server instead"
+	[ -z "$owner" ] || die_hint "config '$name' is managed by link '$owner'" "change it on the server"
+}
+
+# What an import brought in: <type> <name>. A link whose name another link
+# of the import carries too gets a name of its own.
+_imported() {
+	local given="${SEEDEX_IMPORT_NAME:-$2}"
+	if [ "$given" = "$2" ]; then
+		echo "imported $1 '$2'"
+	else
+		echo "imported $1 '$given' as '$2'"
+	fi
 }
 
 # A replacement must not take effect before 'apply', so it is written beside
@@ -241,8 +250,7 @@ _store_config() {
 
 	case "$base" in
 	*[!A-Za-z0-9._-]*)
-		die "config name '$base' contains unsupported characters
-use letters, digits, dot, dash or underscore"
+		die "invalid config name '$base': letters, digits, dot, dash and underscore only"
 		;;
 	esac
 

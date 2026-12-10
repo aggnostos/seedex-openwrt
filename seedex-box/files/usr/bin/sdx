@@ -174,37 +174,76 @@ cmd_logs() {
 	logread -e seedex "$@"
 }
 
-# A link carries a uuid or a password in its userinfo, and these warnings end
-# up in bug reports, so redact that part before printing.
+# A link carries its secrets in the userinfo, the query or a base64 body, and
+# these warnings end up in bug reports: the host and the name are enough.
 _link_label() {
-	printf '%s' "$1" | sed 's|://[^@/]*@|://***@|' | cut -c1-60
+	case "$1" in
+	*://*@*) printf '%s' "$1" | sed 's|://[^#]*@|://***@|; s|?[^#]*||' | cut -c1-60 ;;
+	*://*) printf '%s://***\n' "${1%%://*}" | cut -c1-60 ;;
+	*) printf '%s' "$1" | cut -c1-20 ;;
+	esac
 }
 
+IMPORT_DUPLICATE=4
 IMPORT_NAMES=""
+IMPORT_SEEN=""
+IMPORT_OK=0
+IMPORT_FAILED=0
+IMPORT_SKIPPED=0
+# 1 over a directory or a subscription, where what the box cannot use is
+# skipped; named on its own, it is a failure.
+IMPORT_BATCH=0
+
+# Counts one import by what it returned: the code of the command before it.
+_import_count() {
+	case "$1" in
+	0) IMPORT_OK=$((IMPORT_OK + 1)) ;;
+	"$URI_UNSUPPORTED")
+		if [ "$IMPORT_BATCH" = 1 ]; then
+			IMPORT_SKIPPED=$((IMPORT_SKIPPED + 1))
+		else
+			IMPORT_FAILED=$((IMPORT_FAILED + 1))
+		fi
+		;;
+	"$IMPORT_DUPLICATE") IMPORT_SKIPPED=$((IMPORT_SKIPPED + 1)) ;;
+	*) IMPORT_FAILED=$((IMPORT_FAILED + 1)) ;;
+	esac
+}
 
 _import_link() {
-	local link="$1" tmp name reason
-	# shellcheck source=files/usr/lib/seedex/uri.sh
-	. /usr/lib/seedex/uri.sh
+	local link="$1" tmp given name n=1 sum reason rc
 	seedex_is_uri "$link" || {
 		warn "$(_link_label "$link"): not a supported link (vless, trojan, ss, vmess, hysteria2, tuic, anytls)"
+		case "$link" in
+		*://*) return "$URI_UNSUPPORTED" ;;
+		esac
 		return 1
 	}
 	tmp=$(mktemp -d)
-	if ! seedex_uri_outbound "$link" >"$tmp/out.json" 2>"$tmp/err"; then
+	seedex_uri_outbound "$link" >"$tmp/out.json" 2>"$tmp/err"
+	rc=$?
+	if [ "$rc" != 0 ]; then
 		warn "$(_link_label "$link"): $(cat "$tmp/err")"
-		case "$link" in
-		*\&*) ;;
-		*\?*) warn "if the link had more parameters, quote it: sdx import 'vless://...'" ;;
+		case "$IMPORT_BATCH:$link" in
+		1:* | *\&*) ;;
+		*\?*) hint "a link with more parameters needs quotes: sdx import 'vless://...'" ;;
 		esac
 		rm -rf "$tmp"
-		return 1
+		return "$rc"
 	fi
-	name=$(seedex_uri_name)
-	local base="$name" n=1
+	sum=$(printf '%s' "$link" | md5sum | cut -d' ' -f1)
+	case " $IMPORT_SEEN " in
+	*" $sum "*)
+		rm -rf "$tmp"
+		return "$IMPORT_DUPLICATE"
+		;;
+	esac
+	IMPORT_SEEN="$IMPORT_SEEN $sum"
+	given=$(seedex_uri_name)
+	name="$given"
 	while case " $IMPORT_NAMES " in *" $name "*) true ;; *) false ;; esac do
 		n=$((n + 1))
-		name="$base-$n"
+		name="$given-$n"
 	done
 	IMPORT_NAMES="$IMPORT_NAMES $name"
 	mv "$tmp/out.json" "$tmp/$name.json"
@@ -213,82 +252,83 @@ _import_link() {
 		rm -rf "$tmp"
 		return 1
 	}
+	SEEDEX_IMPORT_NAME="$given"
 	_svc proxy --import "$tmp/$name.json"
-	local rc=$?
-	rm -rf "$tmp"
-	return "$rc"
-}
-
-_import_url() {
-	local url="$1" tmp name rc
-	name="${url#*://}"
-	name="${name%%/*}"
-	name="${name%%:*}"
-	name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '-')
-	tmp=$(mktemp -d)
-	if ! seedex_fetch "$url" "$tmp/${name:-subscription}"; then
-		rm -rf "$tmp"
-		warn "$url: download failed"
-		return 1
-	fi
-	_import_one "$tmp/${name:-subscription}"
 	rc=$?
+	SEEDEX_IMPORT_NAME=""
 	rm -rf "$tmp"
 	return "$rc"
 }
 
 _import_links_file() {
-	local file="$1" name="${1##*/}" src="$1" line ok=0 failed=0 tmp="" decoded
-	# shellcheck source=files/usr/lib/seedex/uri.sh
-	. /usr/lib/seedex/uri.sh
-	if decoded=$(seedex_links_decode <"$file"); then
-		tmp=$(mktemp)
-		printf '%s\n' "$decoded" >"$tmp"
-		src="$tmp"
-	fi
+	local file="$1" line tmp
+	tmp=$(mktemp)
+	seedex_links_decode <"$file" >"$tmp" || cat "$file" >"$tmp"
 	while IFS= read -r line || [ -n "$line" ]; do
 		line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
 		case "$line" in
 		"" | \#*) continue ;;
 		esac
-		if _import_link "$line"; then
-			ok=$((ok + 1))
-		else
-			failed=$((failed + 1))
-		fi
-	done <"$src"
-	[ -z "$tmp" ] || rm -f "$tmp"
-	[ "$failed" -eq 0 ] || [ "$ok" -gt 0 ] || return 1
-	[ "$failed" -eq 0 ] || warn "$name: $failed link(s) skipped"
+		_import_link "$line"
+		_import_count $?
+	done <"$tmp"
+	rm -f "$tmp"
 }
 
-_import_one() {
-	local file="$1" kind reason
+_import_file() {
+	local file="$1" kind="$2" reason
+	reason=$(seedex_config_validate "$file" "$kind") || {
+		warn "$(basename "$file"): $reason"
+		return 1
+	}
+	case "$kind" in
+	vpn) _svc vpn --import "$file" ;;
+	singbox) _svc proxy --import "$file" ;;
+	rules) _svc router --import "$file" ;;
+	esac
+}
 
+# Imports a file and counts what came of it: <file> [<label>].
+_import_one() {
+	local file="$1" label="${2:-}" kind
 	kind=$(seedex_config_kind "$file")
 	case "$kind" in
 	links) _import_links_file "$file" ;;
 	vpn | singbox | rules)
-		reason=$(seedex_config_validate "$file" "$kind") || {
-			warn "$(basename "$file"): $reason"
-			return 1
-		}
-		case "$kind" in
-		vpn) _svc vpn --import "$file" ;;
-		singbox) _svc proxy --import "$file" ;;
-		rules) _svc router --import "$file" ;;
-		esac
+		_import_file "$file" "$kind"
+		_import_count $?
 		;;
 	*)
-		warn "$(basename "$file"): unrecognised — expected an AmneziaWG .conf,
-a sing-box .json, a router rules .json, or proxy links, plain or base64"
-		return 1
+		if [ -n "$label" ]; then
+			warn "$label: unrecognised format"
+			_import_count 1
+		else
+			[ "$IMPORT_BATCH" = 1 ] || warn "$(basename "$file"): unrecognised format"
+			_import_count "$URI_UNSUPPORTED"
+		fi
 		;;
 	esac
 }
 
+_import_url() {
+	local url="$1" tmp name
+	name="${url#*://}"
+	name="${name%%/*}"
+	name="${name##*@}"
+	name="${name%%:*}"
+	name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '-')
+	tmp=$(mktemp -d)
+	if seedex_fetch "$url" "$tmp/${name:-subscription}"; then
+		_import_one "$tmp/${name:-subscription}" subscription
+	else
+		warn "subscription: download failed"
+		_import_count 1
+	fi
+	rm -rf "$tmp"
+}
+
 cmd_import() {
-	local path="" tmp rc sig="sdx import [--force] <source>"
+	local path="" tmp f sig="sdx import [--force] <source>"
 	SEEDEX_IMPORT_FORCE=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
@@ -304,60 +344,40 @@ cmd_import() {
 	done
 	[ -n "$path" ] || usage_error "missing source" "$sig"
 	export SEEDEX_IMPORT_FORCE
+	# shellcheck source=files/usr/lib/seedex/uri.sh
+	. /usr/lib/seedex/uri.sh
 
 	case "$path" in
 	http://* | https://*)
-		_import_url "$path" || exit 1
-		return
+		IMPORT_BATCH=1
+		_import_url "$path"
 		;;
 	*://*)
-		_import_link "$path" || exit 1
-		return
+		_import_link "$path"
+		_import_count $?
 		;;
-	esac
-
-	if [ ! -e "$path" ]; then
-		# shellcheck source=files/usr/lib/seedex/uri.sh
-		. /usr/lib/seedex/uri.sh
-		if printf '%s' "$path" | seedex_links_decode >/dev/null 2>&1; then
+	*)
+		if [ -d "$path" ]; then
+			IMPORT_BATCH=1
+			for f in "$path"/*; do
+				[ ! -f "$f" ] || _import_one "$f"
+			done
+		elif [ -f "$path" ]; then
+			_import_one "$path"
+		elif printf '%s' "$path" | seedex_links_decode >/dev/null 2>&1; then
 			tmp=$(mktemp)
 			printf '%s\n' "$path" >"$tmp"
 			_import_links_file "$tmp"
-			rc=$?
 			rm -f "$tmp"
-			[ "$rc" -eq 0 ] || exit 1
-			return
-		fi
-	fi
-
-	if [ -f "$path" ]; then
-		_import_one "$path" || exit 1
-		return
-	fi
-
-	[ -d "$path" ] || die "no such file or directory: $path"
-
-	local f kind ok=0 failed=0 skipped=0
-	for f in "$path"/*; do
-		[ -f "$f" ] || continue
-
-		kind=$(seedex_config_kind "$f")
-		if [ "$kind" = unknown ]; then
-			skipped=$((skipped + 1))
-			continue
-		fi
-
-		if _import_one "$f"; then
-			ok=$((ok + 1))
 		else
-			failed=$((failed + 1))
+			die "no such file or directory: $path"
 		fi
-	done
+		;;
+	esac
 
-	echo
-	echo "imported $ok, failed $failed, skipped $skipped"
-	[ "$ok" -gt 0 ] || [ "$failed" -eq 0 ] || die "nothing was imported"
-	[ "$failed" -eq 0 ] || exit 1
+	[ "$IMPORT_BATCH" = 0 ] ||
+		echo "imported $IMPORT_OK, failed $IMPORT_FAILED, skipped $IMPORT_SKIPPED"
+	[ "$IMPORT_FAILED" = 0 ]
 }
 
 _config_ref() {

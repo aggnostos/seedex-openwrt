@@ -58,11 +58,10 @@ _import_singbox() {
 		replacing=1
 	fi
 	sid=$(_uci_sanitize_id "$name")
-	[ "$replacing" = 0 ] || _import_may_replace seedex-proxy "$sid" "$name" proxy
+	[ "$replacing" = 0 ] || _import_may_replace seedex-proxy "$sid" "$name"
 	existing=$(uci -q get "seedex-proxy.${sid}.name" 2>/dev/null)
 	if [ -n "$existing" ] && [ "$existing" != "$name" ]; then
-		die "'$name' collides with the existing config '$existing' (both are UCI id '$sid')
-rename one of the two config files"
+		die "config name '$name' is too close to the existing config '$existing'"
 	fi
 
 	if [ "$replacing" = 1 ]; then
@@ -81,11 +80,7 @@ rename one of the two config files"
 
 	[ -z "$staged" ] || uci set "seedex-proxy.${sid}.staged=${staged}"
 
-	if [ "$replacing" = 1 ]; then
-		echo "replaced proxy config '$name' (pending until 'sdx apply')"
-	else
-		echo "added proxy config '$name'"
-	fi
+	_imported "proxy config" "$name"
 }
 
 svc_import_file() { _import_singbox "$1"; }

@@ -3,6 +3,10 @@
 [ -z "${SEEDEX_URI_SH:-}" ] || return 0
 SEEDEX_URI_SH=1
 
+# What a link that is well formed but beyond the box returns, unlike a broken
+# one.
+URI_UNSUPPORTED=3
+
 SEEDEX_URI_SCHEMES="vless trojan ss vmess hysteria2 hy2 tuic anytls"
 
 seedex_is_uri() {
@@ -38,7 +42,7 @@ seedex_links_decode() {
 	esac
 	out=$(_uri_b64d "$blob")
 	[ -n "$out" ] || return 1
-	printf '%s\n' "$out" | grep -qE '^[[:space:]]*[a-z0-9]+://' || return 1
+	printf '%s\n' "$out" | grep -qE "$SEEDEX_URI_PATTERN" || return 1
 	printf '%s\n' "$out"
 }
 
@@ -60,6 +64,11 @@ _uri_q_first() {
 _uri_fail() {
 	printf '%s\n' "$*" >&2
 	return 1
+}
+
+_uri_unsupported() {
+	printf '%s\n' "$*" >&2
+	return "$URI_UNSUPPORTED"
 }
 
 _uri_split() {
@@ -202,7 +211,7 @@ seedex_uri_outbound() {
 		case "$URI_HOSTPORT" in
 		*:*) ;;
 		*)
-			decoded=$(_uri_b64d "$URI_HOSTPORT") || return 1
+			decoded=$(_uri_b64d "$URI_HOSTPORT")
 			[ -n "$decoded" ] || _uri_fail "cannot decode the $URI_SCHEME link" || return 1
 			if [ "$URI_SCHEME" = vmess ]; then
 				URI_VMESS="$decoded"
@@ -232,7 +241,7 @@ seedex_uri_outbound() {
 	tls=null
 	transport=null
 	case "$URI_SCHEME:$(_uri_q headerType)" in
-	vless:http | trojan:http) _uri_fail "tcp header obfuscation (headerType=http) is not supported" || return 1 ;;
+	vless:http | trojan:http) _uri_unsupported "tcp header obfuscation (headerType=http) is not supported" || return $? ;;
 	esac
 
 	case "$URI_SCHEME" in
@@ -251,10 +260,10 @@ seedex_uri_outbound() {
 			;;
 		tls | xtls) tls=$(_uri_tls true "$sni" "${fp:-chrome}" "$insecure" "$(_uri_q alpn)" "" "") ;;
 		"" | none) [ -z "$flow" ] || _uri_fail "flow needs security=tls or reality" || return 1 ;;
-		*) _uri_fail "unsupported security '$sec'" || return 1 ;;
+		*) _uri_unsupported "unsupported security '$sec'" || return $? ;;
 		esac
 		transport=$(_uri_transport "$type" "$path" "$host" "$service") ||
-			_uri_fail "$(_uri_transport_reason "$type")" || return 1
+			_uri_unsupported "$(_uri_transport_reason "$type")" || return $?
 		ob=$(jq -cn --arg s "$URI_HOST" --argjson p "$URI_PORT" --arg uuid "$(_uri_decode "$URI_USERINFO")" --arg flow "$flow" '
 			{type: "vless", server: $s, server_port: $p, uuid: $uuid, packet_encoding: "xudp"}
 			+ (if $flow != "" then {flow: $flow} else {} end)')
@@ -265,15 +274,15 @@ seedex_uri_outbound() {
 		case "$sec" in
 		"" | tls) tls=$(_uri_tls true "$sni" "$fp" "$insecure" "$(_uri_q alpn)" "" "") ;;
 		none) ;;
-		*) _uri_fail "unsupported security '$sec'" || return 1 ;;
+		*) _uri_unsupported "unsupported security '$sec'" || return $? ;;
 		esac
 		transport=$(_uri_transport "$type" "$path" "$host" "$service") ||
-			_uri_fail "$(_uri_transport_reason "$type")" || return 1
+			_uri_unsupported "$(_uri_transport_reason "$type")" || return $?
 		ob=$(jq -cn --arg s "$URI_HOST" --argjson p "$URI_PORT" --arg pw "$(_uri_decode "$URI_USERINFO")" \
 			'{type: "trojan", server: $s, server_port: $p, password: $pw}')
 		;;
 	ss)
-		[ -z "$(_uri_q plugin)" ] || _uri_fail "shadowsocks plugins are not supported" || return 1
+		[ -z "$(_uri_q plugin)" ] || _uri_unsupported "shadowsocks plugins are not supported" || return $?
 		decoded=$(_uri_decode "$URI_USERINFO")
 		case "$decoded" in
 		*:*) ;;
@@ -296,7 +305,7 @@ seedex_uri_outbound() {
 			insecure: ((.allowInsecure // .insecure // false) | tostring), ps: (.ps // "")}' 2>/dev/null) ||
 			_uri_fail "vmess link is not valid JSON" || return 1
 		[ "$(printf '%s' "$v" | jq -r .id)" != null ] || _uri_fail "vmess link has no id" || return 1
-		[ "$(printf '%s' "$v" | jq -r .htype)" = none ] || _uri_fail "vmess header obfuscation is not supported" || return 1
+		[ "$(printf '%s' "$v" | jq -r .htype)" = none ] || _uri_unsupported "vmess header obfuscation is not supported" || return $?
 		[ -n "$URI_FRAGMENT" ] || URI_FRAGMENT=$(printf '%s' "$v" | jq -r .ps)
 		type=$(printf '%s' "$v" | jq -r .net)
 		host=$(printf '%s' "$v" | jq -r .host)
@@ -307,15 +316,15 @@ seedex_uri_outbound() {
 			tls=$(_uri_tls true "$sni" "$(printf '%s' "$v" | jq -r .fp)" \
 				"$(_uri_bool "$(printf '%s' "$v" | jq -r .insecure)")" "$(printf '%s' "$v" | jq -r .alpn)" "" "")
 		transport=$(_uri_transport "$type" "$path" "$host" "$path") ||
-			_uri_fail "$(_uri_transport_reason "$type")" || return 1
+			_uri_unsupported "$(_uri_transport_reason "$type")" || return $?
 		ob=$(printf '%s' "$v" | jq -c --arg s "$URI_HOST" --argjson p "$URI_PORT" \
 			'{type: "vmess", server: $s, server_port: $p, uuid: .id, security: .scy, alter_id: (.aid | tonumber)}')
 		;;
 	hysteria2 | hy2)
 		[ -n "$URI_USERINFO" ] || _uri_fail "hysteria2 link has no password" || return 1
-		[ -z "$(_uri_q pinSHA256)" ] || _uri_fail "pinSHA256 is not supported — use insecure=1 or the JSON export" || return 1
+		[ -z "$(_uri_q pinSHA256)" ] || _uri_unsupported "pinSHA256 is not supported" || return $?
 		case "$(_uri_q mport)$URI_PORT" in
-		*,* | *-*) _uri_fail "port ranges are not supported" || return 1 ;;
+		*,* | *-*) _uri_unsupported "port ranges are not supported" || return $? ;;
 		esac
 		tls=$(_uri_tls true "$sni" "" "$insecure" "" "" "")
 		ob=$(jq -cn --arg s "$URI_HOST" --argjson p "$URI_PORT" --arg pw "$(_uri_decode "$URI_USERINFO")" \
@@ -342,7 +351,7 @@ seedex_uri_outbound() {
 		ob=$(jq -cn --arg s "$URI_HOST" --argjson p "$URI_PORT" --arg pw "$(_uri_decode "$URI_USERINFO")" \
 			'{type: "anytls", server: $s, server_port: $p, password: $pw}')
 		;;
-	*) _uri_fail "unsupported link scheme '$URI_SCHEME'" || return 1 ;;
+	*) _uri_unsupported "unsupported link scheme '$URI_SCHEME'" || return $? ;;
 	esac
 	_uri_wrap "$(seedex_uri_name)" "$ob" "$tls" "$transport"
 }

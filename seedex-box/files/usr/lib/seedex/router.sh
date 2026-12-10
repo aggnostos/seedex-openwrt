@@ -481,7 +481,7 @@ EOF
 
 svc_import_file() {
 	local file="$1" tab sep records pinned
-	local name type enabled url lpath refresh domains ips macs clients iface dns sid d verb
+	local name type enabled url lpath refresh domains ips macs clients iface dns sid d
 	tab=$(printf '\t')
 	sep=$(printf '\037')
 
@@ -497,7 +497,7 @@ svc_import_file() {
 		  ((.client_ip // []) | map(tostring) | join(" ")),
 		  f(.iface),
 		  ((.dns // []) | map(tostring) | join(" ")) ] | @tsv
-	' "$file" 2>/dev/null) || die "cannot parse '$file' — not a valid rules export"
+	' "$file" 2>/dev/null) || die "not a valid rules export"
 	pinned=$(jq -r '.[]? | select((.iface // "") != "" and .type != "overlay") | .name' "$file" | tr '\n' ' ')
 	[ -z "$pinned" ] || die "iface= pins a rule to a tunnel, so its type is overlay: ${pinned% }"
 	_import_check "$file"
@@ -515,18 +515,13 @@ svc_import_file() {
 	taken=$(tr '\n' ' ' <"$taken_file")
 	rm -f "$taken_file"
 	if [ -n "$(printf '%s' "$taken" | tr -d ' ')" ] && [ "${SEEDEX_IMPORT_FORCE:-0}" != 1 ]; then
-		die "these rule names are already used:$(printf '%s' " $taken" | sed 's/ *$//')
-replace them with 'sdx import --force', or remove them with 'sdx router remove'"
+		die_hint "rules already exist: ${taken% }" "sdx import --force replaces them"
 	fi
 
 	printf '%s\n' "$records" | tr "$tab" "$sep" |
 		while IFS="$sep" read -r name type enabled url lpath refresh domains ips macs clients iface dns; do
 			[ -n "$name" ] || continue
 			sid=$(_uci_sanitize_id "$name")
-			verb="added"
-			case " $taken " in
-			*" $name "*) verb="replaced" ;;
-			esac
 
 			uci set "${SVC_ID}.${sid}=${SVC_SECTION}"
 			uci set "${SVC_ID}.${sid}.name=${name}"
@@ -557,7 +552,7 @@ replace them with 'sdx import --force', or remove them with 'sdx router remove'"
 				uci add_list "${SVC_ID}.${sid}.dns=${d}"
 			done
 
-			echo "$verb rule '$name' (type=$type)"
+			_imported rule "$name"
 		done
 }
 

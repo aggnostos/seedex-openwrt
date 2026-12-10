@@ -130,13 +130,16 @@ seedex_config_dir_init() {
 	done
 }
 
+# A line that starts with a link.
+SEEDEX_URI_PATTERN='^[[:space:]]*[A-Za-z][A-Za-z0-9+.-]*://'
+
 seedex_config_kind() {
 	local file="$1"
 	[ -f "$file" ] || return 1
 
 	if grep -qi '^[[:space:]]*\[Interface\]' "$file"; then
 		echo vpn
-	elif head -c 200 "$file" | grep -qE '^[[:space:]]*[a-z0-9]+://'; then
+	elif head -c 200 "$file" | grep -qE "$SEEDEX_URI_PATTERN"; then
 		echo links
 	elif head -c 200 "$file" | grep -q '^[[:space:]]*\['; then
 		echo rules
