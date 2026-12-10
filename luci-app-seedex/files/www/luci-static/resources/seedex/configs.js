@@ -51,7 +51,7 @@ return baseclass.extend({
 			},
 
 			entryName: function(s) {
-				return s.name || s['.name'];
+				return s.name || _('unnamed');
 			},
 
 			// What the Configs lines of sdx show: the RTT of an answering

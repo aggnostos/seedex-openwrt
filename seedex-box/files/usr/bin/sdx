@@ -101,12 +101,19 @@ cmd_service() {
 
 # changes, apply and revert over every service that has pending changes.
 _pending_all() {
-	local action="$1" order="$SEEDEX_SERVICES" svc did=0 failed=""
+	local action="$1" order="$SEEDEX_SERVICES" svc out rc did=0 failed=""
 	# The tunnels come up before the router that steers into them.
 	[ "$action" != apply ] || order="dns vpn proxy router"
 	for svc in $order; do
-		_svc "$svc" "$action"
-		case $? in
+		if [ "$action" = changes ]; then
+			out=$(_svc "$svc" changes)
+			rc=$?
+			[ "$rc" != 0 ] || printf '%s\n' "$out" | sed "s/^/$svc: /"
+		else
+			_svc "$svc" "$action"
+			rc=$?
+		fi
+		case "$rc" in
 		0) did=1 ;;
 		"$SVC_NOOP") ;;
 		*) failed="$failed $svc" ;;

@@ -73,7 +73,7 @@ return view.extend({
 	renderRules: function(refresh) {
 		var self = this;
 		var rows = api.sections(self.values, 'rule').map(function(s) {
-			var name = s.name || s['.name'];
+			var name = s.name || _('unnamed');
 			var enabled = s.enabled == '1';
 			var domains = L.toArray(s.domain).length;
 			var ips = L.toArray(s.ip).length;
@@ -118,7 +118,7 @@ return view.extend({
 		var self = this;
 		var isNew = !s;
 		s = s || {};
-		var oldName = s.name || s['.name'] || '';
+		var oldName = s.name || '';
 
 		var name = api.input(oldName, 'youtube');
 		var type = api.select(s.type || 'overlay', [

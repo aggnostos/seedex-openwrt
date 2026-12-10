@@ -31,7 +31,11 @@ _run() {
 _pending() {
 	local svc
 	for svc in $SERVICES; do
-		uci changes "seedex-$svc" 2>/dev/null |
+		# shellcheck disable=SC1090
+		(
+			. "/usr/lib/seedex/$svc.sh"
+			svc_changes_list
+		) |
 			jq -R -s --arg svc "$svc" '{($svc): (split("\n") | map(select(length > 0)))}'
 	done | jq -s 'add // {}'
 }
