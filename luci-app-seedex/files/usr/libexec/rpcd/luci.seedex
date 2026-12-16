@@ -84,7 +84,7 @@ _tunnels() {
 		seedex_config_states "seedex-$svc" config "$svc" | jq -R -s --arg svc "$svc" '
 			{($svc): (split("\n") | map(select(length > 0) | split("\u001f")
 				| {key: .[0], value: {state: .[1], active: (.[2] == "1"),
-				   rtt: (if .[3] == "" then null else (.[3] | tonumber) end)}})
+				   rtt: (if .[3] == "" then null else (.[3] | tonumber) end), via: .[6]}})
 				| from_entries)}'
 	done | jq -s 'add // {}'
 }
