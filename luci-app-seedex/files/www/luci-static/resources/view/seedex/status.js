@@ -1,8 +1,6 @@
 'use strict';
-'require view';
-'require poll';
-'require dom';
 'require seedex.api as api';
+'require seedex.page as page';
 
 var SERVICES = [ 'router', 'vpn', 'proxy', 'dns' ];
 
@@ -13,82 +11,64 @@ var REASONS = {
 	all_unreachable: _('no tunnel answers')
 };
 
-return view.extend({
-	handleSave: null,
-	handleSaveApply: null,
-	handleReset: null,
+function renderUplink(status) {
+	var u = status.uplink || {}, inet = u.internet || {}, ov = u.overlay || {};
+	var rtt = function(v) { return v != null ? _('%d ms').format(v) : ''; };
+	return E('div', { 'class': 'cbi-section' }, [
+		E('h3', {}, [ _('Uplink') ]),
+		api.table([ '', _('State'), _('Tunnel'), { title: _('RTT'), num: true } ], [
+			[ _('Internet'), inet.up ? api.state(_('Reachable'), 'ok') : api.state(_('Unreachable'), 'bad'),
+			  '', inet.up ? rtt(inet.rtt) : '' ],
+			[ _('Overlay'), ov.up ? api.state(_('Up'), 'ok') : api.state(_('Down'), 'bad'),
+			  ov.up ? ov.tunnel + (ov.via ? ' (' + ov.via + ')' : '') : (REASONS[ov.reason] || ov.reason || ''),
+			  ov.up ? rtt(ov.rtt) : '' ]
+		])
+	]);
+}
 
-	load: function() {
-		return api.status();
-	},
-
-	refresh: function() {
-		var self = this;
-		return api.status().then(function(status) {
-			self.status = status;
-			dom.content(self.body, self.renderBody());
-		}, api.fail);
-	},
-
-	render: function(status) {
-		this.status = status;
-		this.body = E('div', {}, this.renderBody());
-		poll.add(L.bind(this.refresh, this), 5);
-		return E('div', {}, [
-			E('h2', {}, 'Seedex'),
-			this.body
-		]);
-	},
-
-	renderBody: function() {
-		var s = this.status;
-		var refresh = L.bind(this.refresh, this);
-		var act = function(svc, action) {
-			return function() {
-				return api.run(svc, action).catch(api.fail).then(refresh);
-			};
+return page.create({
+	title: 'Seedex',
+	interval: 5,
+	content: function() {
+		var view = this, status = this.status;
+		var control = function(svc, action, label, cls) {
+			return api.button(label, cls || 'cbi-button-action', function() {
+				return view.act(svc, action);
+			});
 		};
-		var svcRows = SERVICES.map(function(svc) {
-			var running = api.running(s, svc);
-			return [ api.mark(running), api.labels[svc], running ? _('running') : _('stopped'),
-				E('div', {}, [
-					api.button(running ? _('Stop') : _('Start'), 'cbi-button-action',
-						act(svc, running ? 'stop' : 'start'), this),
+		var risky = function(svc, title, label, cls) {
+			return api.button(label, cls || 'cbi-button-action', function() {
+				api.confirm(title, _('Traffic leaves through the provider until you start it again.'), label, function() {
+					return api.run(svc, 'stop').then(L.bind(view.refresh, view));
+				});
+			});
+		};
+
+		var rows = SERVICES.map(function(svc) {
+			var running = api.running(status, svc);
+			return [
+				api.labels[svc],
+				running ? api.state(_('Running'), 'ok') : api.state(_('Stopped'), 'bad'),
+				[
+					!running ? control(svc, 'start', _('Start'))
+						: svc === 'router' ? risky(svc, _('Stop Router?'), _('Stop'))
+						: control(svc, 'stop', _('Stop')),
 					' ',
-					api.button(_('Restart'), 'cbi-button-action', act(svc, 'restart'), this)
-				]) ];
-		}, this);
-
-		var u = s.uplink || {}, inet = u.internet || {}, ov = u.overlay || {};
-		var uplinkRows = [
-			[ api.mark(inet.up), _('Internet'), '',
-			  inet.up ? '%d ms'.format(inet.rtt) : _('unreachable') ],
-			[ api.mark(ov.up), _('Overlay'),
-			  ov.up ? ov.tunnel + (ov.via ? ' (' + ov.via + ')' : '') : '',
-			  ov.up ? (ov.rtt != null ? '%d ms'.format(ov.rtt) : '') : (REASONS[ov.reason] || ov.reason || '') ]
-		];
-
-		var stopAll = function() {
-			if (!confirm(_('Stop every Seedex service? Traffic leaves through the provider until they start again.')))
-				return Promise.resolve();
-			return act('', 'stop')();
-		};
+					running ? control(svc, 'restart', _('Restart')) : ''
+				]
+			];
+		});
 
 		return [
+			renderUplink(status),
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, _('Uplink')),
-				api.table([ '', '', _('Tunnel'), _('RTT') ], uplinkRows)
-			]),
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, _('Services')),
-				E('div', {}, [
-					api.button(_('Start all'), 'cbi-button-action', act('', 'start'), this),
-					' ',
-					api.button(_('Stop all'), 'cbi-button-negative', stopAll, this),
-					' ',
-					api.button(_('Restart all'), 'cbi-button-action', act('', 'restart'), this)
-				]),
-				api.table([ '', '', _('State'), '' ], svcRows)
+				E('h3', {}, [ _('Services') ]),
+				api.table([ _('Service'), _('State'), { title: '', num: true } ], rows),
+				api.row([
+					control('', 'start', _('Start all')),
+					control('', 'restart', _('Restart all')),
+					risky('', _('Stop every Seedex service?'), _('Stop all'), 'cbi-button-negative')
+				])
 			])
 		];
 	}
