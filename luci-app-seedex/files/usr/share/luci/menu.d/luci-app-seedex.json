@@ -64,12 +64,12 @@
     }
   },
 
-  "admin/services/seedex/system": {
-    "title": "System",
+  "admin/services/seedex/maintenance": {
+    "title": "Maintenance",
     "order": 50,
     "action": {
       "type": "view",
-      "path": "seedex/system"
+      "path": "seedex/maintenance"
     }
   }
 }
