@@ -263,8 +263,21 @@ _show_list() {
 	done
 }
 
+# A section id no rule holds yet. A renamed rule keeps the id it was created
+# with, so the id made from a free name may still be taken.
+_rule_free_id() {
+	local base id n=2
+	base=$(_uci_sanitize_id "$1")
+	id="$base"
+	while uci -q get "seedex-router.${id}" >/dev/null; do
+		id="${base}_$n"
+		n=$((n + 1))
+	done
+	printf '%s\n' "$id"
+}
+
 _rule_add() {
-	local name="${1:-}" sig="sdx router add <name> type=<type> [key=value …]" arg v sid existing
+	local name="${1:-}" sig="sdx router add <name> type=<type> [key=value …]" arg v sid
 	local type="" iface_name="" list_url="" list_path="" list_refresh="" dns=""
 	local add_domains="" add_ips="" add_macs="" add_clients=""
 	case "$name" in
@@ -304,9 +317,7 @@ _rule_add() {
 	[ "$type" != block ] || [ -z "$add_macs$add_clients" ] || die "block rules match destinations, not clients"
 
 	! _find_section_by_name seedex-router rule "$name" >/dev/null || die "rule '$name' already exists"
-	sid=$(_uci_sanitize_id "$name")
-	existing=$(uci -q get "seedex-router.${sid}.name" 2>/dev/null)
-	[ -z "$existing" ] || die "rule name '$name' is too close to the existing rule '$existing'"
+	sid=$(_rule_free_id "$name")
 
 	uci set "seedex-router.${sid}=rule" || die "cannot add rule '$name'"
 	uci set "seedex-router.${sid}.name=${name}"
@@ -440,7 +451,7 @@ svc_export() {
 }
 
 _import_check() {
-	local file="$1" bad v name sid existing
+	local file="$1" bad v
 	bad=$(jq -r '.[]?
 		| select(((.client_mac // []) + (.client_ip // []) | length) > 0)
 		| select(((.domain // []) + (.ip // []) | length) > 0 or (.list_url // "") != "" or (.list_path // "") != "")
@@ -452,13 +463,8 @@ _import_check() {
 		| select(.type == "block" or (((.domain // []) | length) == 0 and (.list_url // "") == "" and (.list_path // "") == ""))
 		| .name' "$file" | tr '\n' ' ')
 	[ -z "$bad" ] || die "dns= serves a rule's domains, these rules have none to serve: ${bad% }"
-	bad=$(jq -r '.[]? | .name' "$file" | while IFS= read -r name; do
-		printf '%s %s\n' "$(_uci_sanitize_id "$name")" "$name"
-	done | awk -v q="'" '{
-		id = $1; sub(/^[^ ]* /, "")
-		names[id] = names[id] (cnt[id]++ ? ", " : "") q $0 q
-	} END { for (id in cnt) if (cnt[id] > 1) print names[id] }')
-	[ -z "$bad" ] || die "these rule names are too close to each other, rename all but one: $bad"
+	bad=$(jq -r '.[]? | .name' "$file" | sort | uniq -d | tr '\n' ' ')
+	[ -z "$bad" ] || die "the file has more than one rule with the same name: ${bad% }"
 	for v in $(jq -r '.[]? | .client_mac[]?' "$file"); do
 		! bad=$(_bad_mac "$v") || die "$bad"
 	done
@@ -468,15 +474,6 @@ _import_check() {
 	for v in $(jq -r '.[]? | .dns[]?' "$file"); do
 		! bad=$(_bad_dns "$v") || die "$bad"
 	done
-	while IFS= read -r name; do
-		[ -n "$name" ] || continue
-		sid=$(_uci_sanitize_id "$name")
-		existing=$(uci -q get "${SVC_ID}.${sid}.name")
-		[ -z "$existing" ] || [ "$existing" = "$name" ] ||
-			die "rule name '$name' is too close to the existing rule '$existing'"
-	done <<EOF
-$(jq -r '.[]? | .name' "$file")
-EOF
 }
 
 svc_import_file() {
@@ -521,7 +518,8 @@ svc_import_file() {
 	printf '%s\n' "$records" | tr "$tab" "$sep" |
 		while IFS="$sep" read -r name type enabled url lpath refresh domains ips macs clients iface dns; do
 			[ -n "$name" ] || continue
-			sid=$(_uci_sanitize_id "$name")
+			sid=$(_find_section_by_name "$SVC_ID" "$SVC_SECTION" "$name") ||
+				sid=$(_rule_free_id "$name")
 
 			uci set "${SVC_ID}.${sid}=${SVC_SECTION}"
 			uci set "${SVC_ID}.${sid}.name=${name}"
