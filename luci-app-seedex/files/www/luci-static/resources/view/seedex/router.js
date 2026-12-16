@@ -1,225 +1,293 @@
 'use strict';
-'require view';
-'require ui';
-'require poll';
 'require dom';
 'require seedex.api as api';
-
-var SVC = 'router';
+'require seedex.page as page';
 
 var SETTINGS = [
-	{ key: 'default_route', label: _('Default route'),
-	  options: [ [ 'overlay', _('overlay — everything through the tunnel, rules make exceptions') ],
-	             [ 'direct', _('direct — everything via WAN, rules pick what goes through the tunnel') ] ] },
-	{ key: 'kill_switch', label: _('Kill switch'),
-	  options: [ [ '1', _('on — traffic meant for the tunnel is dropped when no tunnel is up') ],
-	             [ '0', _('off — it falls back to the WAN') ] ] },
-	{ key: 'watchdog_mode', label: _('Watchdog mode'),
-	  options: [ [ 'fastest', _('fastest — move to a clearly faster tunnel') ],
-	             [ 'priority', _('priority — move to a tunnel of higher priority, never for speed') ],
-	             [ 'failover', _('failover — stay on a tunnel until it fails') ] ] },
-	{ key: 'watchdog_interval', label: _('Watchdog interval'), placeholder: '30', hint: _('seconds') },
-	{ key: 'watchdog_timeout', label: _('Watchdog timeout'), placeholder: '5', hint: _('seconds') },
-	{ key: 'watchdog_url', label: _('Watchdog URL'), placeholder: 'https://www.gstatic.com/generate_204' },
-	{ key: 'watchdog_tolerance', label: _('Switch margin'), placeholder: '100',
-	  hint: _('ms: in fastest mode, another tunnel must be faster by more than this') },
-	{ key: 'watchdog_checks', label: _('Switch checks'), placeholder: '3',
-	  hint: _('probes in a row the better tunnel must win before the switch') }
+	{ key: 'default_route', label: _('Default route'), def: 'overlay', radio: [
+		[ 'overlay', _('Tunnel'), _('Rules make exceptions.') ],
+		[ 'direct', _('Direct'), _('Rules pick what goes through the tunnel.') ]
+	] },
+	{ key: 'kill_switch', label: _('Kill switch'), def: '1', radio: [
+		[ '1', _('On'), _('Nothing meant for the tunnel leaves through the provider.') ],
+		[ '0', _('Off'), _('Traffic continues without the tunnel.') ]
+	] },
+	{ key: 'watchdog_mode', label: _('Watchdog mode'), def: 'fastest', radio: [
+		[ 'fastest', _('Fastest'), _('Moves to a clearly faster tunnel.') ],
+		[ 'priority', _('Priority'), _('Moves to a tunnel of higher priority, never for speed.') ],
+		[ 'failover', _('Failover'), _('Stays on a tunnel until it fails.') ]
+	] },
+	{ key: 'watchdog_interval', label: _('Watchdog interval'), def: '30', fold: true, hint: _('Seconds') },
+	{ key: 'watchdog_timeout', label: _('Watchdog timeout'), def: '5', fold: true, hint: _('Seconds') },
+	{ key: 'watchdog_url', label: _('Watchdog URL'), def: 'https://www.gstatic.com/generate_204', fold: true },
+	{ key: 'watchdog_tolerance', label: _('Switch margin'), def: '100', fold: true,
+	  hint: _('Milliseconds. In Fastest mode, another tunnel must be faster by more than this.') },
+	{ key: 'watchdog_checks', label: _('Switch checks'), def: '3', fold: true,
+	  hint: _('How many in a row the better tunnel must win') }
 ];
 
 function splitList(text) {
 	return text.split(/[\s,]+/).filter(function(v) { return v !== ''; });
 }
 
-return view.extend({
-	handleSave: null,
-	handleSaveApply: null,
-	handleReset: null,
+function isMac(v) {
+	return /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(v);
+}
 
-	load: function() {
-		return Promise.all([ api.status(), api.config(SVC) ]);
-	},
+function isAddress(v) {
+	return /^[0-9.]+(\/[0-9]+)?$/.test(v) || (v.indexOf(':') >= 0 && /^[0-9a-f:.]+(\/[0-9]+)?$/i.test(v));
+}
 
-	refresh: function() {
-		var self = this;
-		return Promise.all([ api.status(), api.config(SVC) ]).then(function(r) {
-			self.status = r[0];
-			self.values = r[1];
-			dom.content(self.body, self.renderBody());
-		}, api.fail);
-	},
+function devices(s) {
+	return L.toArray(s.client_mac).concat(L.toArray(s.client_ip));
+}
 
-	render: function(data) {
-		this.status = data[0];
-		this.values = data[1];
-		this.body = E('div', {}, this.renderBody());
-		poll.add(L.bind(this.refresh, this), 10);
-		return E('div', {}, [
-			E('h2', {}, 'Seedex ' + api.labels[SVC]),
-			this.body
+function sites(s) {
+	return L.toArray(s.domain).concat(L.toArray(s.ip));
+}
+
+function matches(s) {
+	var own = devices(s), kind = _('Clients') + ': ';
+	if (!own.length) {
+		own = sites(s);
+		kind = '';
+	}
+	var shown = own.slice(0, 2);
+	if (own.length > 2)
+		shown.push(_('%d more').format(own.length - 2));
+	if (s.list_url)
+		shown.push(_('list by URL'));
+	if (s.list_path)
+		shown.push(_('list from a file'));
+	return shown.length ? kind + shown.join(', ') : _('(empty)');
+}
+
+function path(s) {
+	if (s.type === 'block')
+		return _('Block');
+	if (s.type === 'direct')
+		return _('Direct');
+	return s.iface ? _('Tunnel: %s').format(s.iface) : _('Tunnel');
+}
+
+// What turns rule s (null for a new one) into what the form holds, as the
+// arguments of 'sdx router add' or 'update'. Only what changed: 'domain=a,b'
+// replaces the list, so an unchanged one would still show up as pending.
+function ruleArgs(s, form) {
+	var old = s || {};
+	var clears = [], sets = [], args = [ s ? old.name : form.name ];
+
+	// A list that keeps entries changes by them alone: add-domain=,
+	// del-domain=, so that the pending changes show just those.
+	[ 'client_mac', 'client_ip', 'domain', 'ip' ].forEach(function(key) {
+		var now = form[key], was = L.toArray(old[key]);
+		if (key === 'client_mac') {
+			now = now.map(function(v) { return v.toLowerCase(); });
+			was = was.map(function(v) { return v.toLowerCase(); });
+		}
+		if (now.join(',') === was.join(','))
+			return;
+		if (!now.length) {
+			clears.push(key + '=');
+			return;
+		}
+		var gone = was.filter(function(v) { return now.indexOf(v) < 0; });
+		var added = now.filter(function(v) { return was.indexOf(v) < 0; });
+		if (!was.length || gone.length + added.length >= now.length) {
+			sets.push(key + '=' + now.join(','));
+			return;
+		}
+		if (gone.length)
+			sets.push('del-' + key + '=' + gone.join(','));
+		if (added.length)
+			sets.push('add-' + key + '=' + added.join(','));
+	});
+
+	[ [ 'list_url', 'del-url' ], [ 'list_path', 'del-path' ], [ 'list_refresh', 'del-refresh' ] ].forEach(function(f) {
+		if (form[f[0]] === (old[f[0]] || ''))
+			return;
+		if (form[f[0]])
+			sets.push(f[0] + '=' + form[f[0]]);
+		else
+			clears.push(f[1]);
+	});
+
+	var wasDns = L.toArray(old.dns).join(',');
+	if (form.dns !== wasDns)
+		sets.push('dns=' + (form.dns || 'default'));
+
+	if (!s)
+		return args.concat([ 'type=' + form.type ], form.iface ? [ 'iface=' + form.iface ] : [], sets);
+
+	if (form.name !== old.name)
+		args.push('name=' + form.name);
+	if (form.iface !== (old.iface || ''))
+		args.push('iface=' + form.iface);
+	// What a save clears goes before the type, and what it adds after: a
+	// rule of clients must lose them before it blocks, and a blocking one
+	// must turn before it takes them.
+	return args.concat(clears, form.type !== (old.type || 'overlay') ? [ 'type=' + form.type ] : [], sets);
+}
+
+function removeRule(view, name) {
+	api.confirm(_('Remove rule "%s"?').format(name), _('It goes away when you apply the changes.'),
+		_('Remove'), function() {
+			return api.run('router', 'remove', [ name ]).then(L.bind(view.refresh, view));
+		});
+}
+
+function openEditor(view, s) {
+	var isNew = !s;
+	return Promise.all([ api.config('vpn'), api.config('proxy') ]).then(function(r) {
+		var old = s || {};
+		var name = api.input(old.name || '', 'youtube');
+		var kind = api.radio('kind', devices(old).length ? 'devices' : 'sites', [
+			[ 'sites', _('Destinations') ],
+			[ 'devices', _('Clients'), _('All traffic of these devices.') ]
 		]);
-	},
+		var type = api.radio('type', old.type || 'overlay', [
+			[ 'overlay', _('Tunnel') ],
+			[ 'direct', _('Direct') ],
+			[ 'block', _('Block') ]
+		]);
+		var what = api.textarea(sites(old).join('\n'), 5, 'youtube.com\n10.0.0.0/8');
+		var who = api.textarea(devices(old).join('\n'), 5, 'aa:bb:cc:dd:ee:ff\n192.168.1.20');
+		var listUrl = api.input(old.list_url, 'https://example.org/domains.txt');
+		var listPath = api.input(old.list_path, '/etc/seedex/lists/custom.txt');
+		var listRefresh = api.input(old.list_refresh, '12h');
+		var dns = api.input(L.toArray(old.dns).join(', '), '10.0.0.53');
 
-	renderBody: function() {
-		var refresh = L.bind(this.refresh, this);
-		return [
-			api.serviceHeader(SVC, this.status, refresh, this),
-			api.pendingBanner(SVC, this.status, refresh, this),
-			this.renderRules(refresh),
-			api.settingsCard(SVC, SETTINGS, this.values, refresh, this)
-		];
-	},
+		var pins = [];
+		[ r[0], r[1] ].forEach(function(values) {
+			api.sections(values, 'config').forEach(function(c) {
+				pins.push([ c.name, c.reserved == '1' ? _('%s (reserved)').format(c.name) : c.name ]);
+			});
+		});
+		if (old.iface && !pins.some(function(p) { return p[0] === old.iface; }))
+			pins.push([ old.iface, _('%s (missing)').format(old.iface) ]);
+		var iface = api.select(old.iface || '', [ [ '', '' ] ].concat(pins));
 
-	renderRules: function(refresh) {
-		var self = this;
-		var rows = api.sections(self.values, 'rule').map(function(s) {
+		var whatField = E('div', {}, [
+			api.field(_('Destinations'), what, _('Domains with their subdomains, IP addresses or ranges, one per line')),
+			api.field(_('List URL'), listUrl, _('Downloaded when the router starts')),
+			api.field(_('List path'), listPath, _('A local file on the router')),
+			api.field(_('List refresh'), listRefresh, _('e.g. 12h or 1d'))
+		]);
+		var whoField = api.field(_('Clients'), who, _('MAC addresses, IP addresses or subnets, one per line'));
+		var ifaceField = api.field(_('Tunnel'), iface, _('Empty: the tunnel the watchdog picks'));
+		var dnsField = api.field(_('DNS'), dns, _('For the domains of this rule only. Queries take the path of the rule.'));
+
+		// Shows the fields that mean something for what is chosen.
+		var arrange = function() {
+			var dev = api.value(kind) === 'devices';
+			var block = type.querySelector('[value="block"]');
+			if (dev && block.checked)
+				type.querySelector('[value="overlay"]').checked = true;
+			dom.parent(block, 'label').hidden = dev;
+			dom.parent(block, 'label').style.display = dev ? 'none' : '';
+			whoField.style.display = dev ? '' : 'none';
+			whatField.style.display = dev ? 'none' : '';
+			ifaceField.style.display = api.value(type) === 'overlay' ? '' : 'none';
+			dnsField.style.display = (dev || api.value(type) === 'block') ? 'none' : '';
+		};
+		kind.addEventListener('change', arrange);
+		type.addEventListener('change', arrange);
+		arrange();
+
+		api.modal(isNew ? _('Add rule') : old.name, [
+			api.field(_('Name'), name),
+			api.field(_('Target'), kind),
+			whatField,
+			whoField,
+			api.field(_('Type'), type),
+			ifaceField,
+			dnsField
+		], isNew ? _('Add') : _('Save'), function() {
+			var dev = api.value(kind) === 'devices', to = api.value(type);
+			var own = splitList(dev ? who.value : what.value);
+			var form = {
+				name: name.value.trim(),
+				type: to,
+				iface: to === 'overlay' ? iface.value : '',
+				client_mac: dev ? own.filter(isMac) : [],
+				client_ip: dev ? own.filter(function(v) { return !isMac(v); }) : [],
+				domain: dev ? [] : own.filter(function(v) { return !isAddress(v); }),
+				ip: dev ? [] : own.filter(isAddress),
+				list_url: dev ? '' : listUrl.value.trim(),
+				list_path: dev ? '' : listPath.value.trim(),
+				list_refresh: dev ? '' : listRefresh.value.trim(),
+				dns: (dev || to === 'block') ? '' : splitList(dns.value).filter(function(v) {
+					return v !== 'default';
+				}).join(',')
+			};
+			if (!form.name)
+				throw new Error(_('Enter a name.'));
+			if (!own.length && !form.list_url && !form.list_path)
+				throw new Error(_('Enter at least one item to match.'));
+			var args = ruleArgs(s, form);
+			if (!isNew && args.length === 1)
+				return;
+			return api.run('router', isNew ? 'add' : 'update', args).then(L.bind(view.refresh, view));
+		}, {
+			extra: isNew ? '' : api.button(_('Remove rule'), 'cbi-button-negative', function() {
+				removeRule(view, old.name);
+			})
+		});
+	}, api.fail);
+}
+
+function openImport(view) {
+	var file = E('input', { 'type': 'file', 'accept': '.json,application/json' });
+	api.modal(_('Import rules'), [
+		api.field(_('File'), file, _('A .json file of rules that "sdx router export" wrote'))
+	], _('Import'), function() {
+		var picked = file.files && file.files[0];
+		if (!picked)
+			throw new Error(_('Choose a file.'));
+		return api.readFile(picked).then(function(content) {
+			if (!/^﻿?\s*\[(?!Interface\])/i.test(content))
+				throw new Error(_('This is not a file of rules.'));
+			return api.importConfig(picked.name, content);
+		}).then(function(out) {
+			api.notify(out);
+			return view.refresh();
+		});
+	});
+}
+
+return page.create({
+	title: 'Seedex Router',
+	svc: 'router',
+	folded: _('Watchdog settings'),
+	settings: SETTINGS,
+	content: function() {
+		var view = this;
+		var rows = api.sections(this.values, 'rule').map(function(s) {
 			var name = s.name || _('unnamed');
-			var enabled = s.enabled == '1';
-			var domains = L.toArray(s.domain).length;
-			var ips = L.toArray(s.ip).length;
-			var clients = L.toArray(s.client_mac).length + L.toArray(s.client_ip).length;
-			var source = [];
-			if (clients) source.push(_('%d clients').format(clients));
-			if (domains) source.push(_('%d domains').format(domains));
-			if (ips) source.push(_('%d IPs').format(ips));
-			if (s.list_url) source.push(_('URL list'));
-			if (s.list_path) source.push(_('file list'));
-
-			return [ api.mark(enabled), name, s.type || '—', s.iface || '—', source.join(' + ') || _('(empty)'),
-				E('div', {}, [
-					api.button(_('Edit'), 'cbi-button-action', function() {
-						return self.openEditor(s, refresh);
-					}, self),
-					' ',
-					api.button(enabled ? _('Disable') : _('Enable'), 'cbi-button-neutral', function() {
-						return api.run(SVC, enabled ? 'disable' : 'enable', [ name ]).catch(api.fail).then(refresh);
-					}, self),
-					' ',
-					api.button(_('Remove'), 'cbi-button-remove', function() {
-						if (!confirm(_('Remove rule "%s"?').format(name)))
-							return Promise.resolve();
-						return api.run(SVC, 'remove', [ name ]).catch(api.fail).then(refresh);
-					}, self)
-				]) ];
+			return [
+				api.toggle(s.enabled == '1', _('Enable %s').format(name), function(on) {
+					return view.act('router', on ? 'enable' : 'disable', [ name ]);
+				}),
+				E('strong', {}, [ name ]),
+				path(s),
+				matches(s),
+				api.rowActions(api.button(_('Edit'), 'cbi-button-edit', function() {
+					return openEditor(view, s);
+				}), api.removeButton(_('Remove rule "%s"').format(name), function() {
+					removeRule(view, name);
+				}))
+			];
 		});
 
 		return E('div', { 'class': 'cbi-section' }, [
-			E('h3', {}, _('Rules')),
-			api.table([ '', _('Name'), _('Type'), _('Tunnel'), _('Source'), '' ], rows, _('No rules yet')),
-			E('div', { 'class': 'cbi-page-actions' }, [
-				api.button(_('Add rule'), 'cbi-button-add', function() {
-					return self.openEditor(null, refresh);
-				}, self)
+			E('h3', {}, [ _('Rules') ]),
+			api.table([ '', _('Name'), _('Route'), _('Targets'), { title: '', num: true } ],
+				rows, _('No rules yet')),
+			rows.length ? api.hint(_('Rules for devices win over rules for sites.')) : '',
+			api.row([
+				api.button(_('Add rule'), 'cbi-button-add', function() { return openEditor(view, null); }),
+				api.button(_('Import rules'), 'cbi-button-neutral', function() { openImport(view); })
 			])
 		]);
-	},
-
-	openEditor: function(s, refresh) {
-		var self = this;
-		var isNew = !s;
-		s = s || {};
-		var oldName = s.name || '';
-
-		var name = api.input(oldName, 'youtube');
-		var type = api.select(s.type || 'overlay', [
-			[ 'overlay', _('overlay — send through the tunnel') ],
-			[ 'direct', _('direct — send via WAN') ],
-			[ 'block', _('block — NXDOMAIN for domains, drop for IPs') ]
-		]);
-		var macs = api.textarea(L.toArray(s.client_mac).join('\n'), 3, 'aa:bb:cc:dd:ee:ff');
-		var clientIps = api.textarea(L.toArray(s.client_ip).join('\n'), 3, '192.168.1.20\n10.0.20.0/24');
-		var domains = api.textarea(L.toArray(s.domain).join('\n'), 6, 'youtube.com\ngooglevideo.com');
-		var ips = api.textarea(L.toArray(s.ip).join('\n'), 4, '1.1.1.1\n10.0.0.0/8\n2606:4700::/32');
-		var listUrl = api.input(s.list_url, 'https://example.org/domains.txt');
-		var listPath = api.input(s.list_path, '/etc/seedex/lists/custom.txt');
-		var listRefresh = api.input(s.list_refresh, '12h');
-		var iface = api.input(s.iface, 'awg-router');
-		var oldDns = L.toArray(s.dns).join(', ');
-		var dns = api.input(oldDns, 'default');
-
-		var save = function() {
-			var n = name.value.trim();
-			if (!n)
-				return Promise.reject(new Error(_('Name is required')));
-			var args = [];
-			var pin = iface.value.trim();
-			if (isNew) {
-				args.push(n, 'type=' + type.value);
-				if (pin)
-					args.push('iface=' + pin);
-			}
-			else {
-				args.push(oldName);
-				if (n !== oldName)
-					args.push('name=' + n);
-				if (pin !== (s.iface || ''))
-					args.push('iface=' + pin);
-				if (type.value !== (s.type || 'overlay'))
-					args.push('type=' + type.value);
-			}
-			// Only what the user changed: 'domain=a,b' replaces the list, so an
-			// unchanged one would still show up as pending.
-			// What a save clears goes first: a rule turning from destinations
-			// to clients must lose its domains and lists before it takes a MAC.
-			var lists = [ [ macs, 'client_mac' ], [ clientIps, 'client_ip' ], [ domains, 'domain' ], [ ips, 'ip' ] ]
-				.map(function(f) {
-					var list = splitList(f[0].value), old = L.toArray(s[f[1]]);
-					if (f[1] === 'client_mac') {
-						list = list.map(function(v) { return v.toLowerCase(); });
-						old = old.map(function(v) { return v.toLowerCase(); });
-					}
-					return [ f[1], list, list.join(',') !== old.join(','), old ];
-				}).filter(function(l) { return l[2]; });
-			lists.filter(function(l) { return !l[1].length; }).forEach(function(l) {
-				args.push(l[0] + '=');
-			});
-			[ [ listUrl, 'list_url', 'del-url' ],
-			  [ listPath, 'list_path', 'del-path' ],
-			  [ listRefresh, 'list_refresh', 'del-refresh' ] ].forEach(function(f) {
-				var v = f[0].value.trim();
-				if (v === (s[f[1]] || ''))
-					return;
-				args.push(v ? f[1] + '=' + v : f[2]);
-			});
-			// A list that keeps entries changes by them alone: add-domain=,
-			// del-domain=, so that the pending changes show just those.
-			lists.filter(function(l) { return l[1].length; }).forEach(function(l) {
-				var gone = l[3].filter(function(v) { return l[1].indexOf(v) < 0; });
-				var added = l[1].filter(function(v) { return l[3].indexOf(v) < 0; });
-				if (!l[3].length || gone.length + added.length >= l[1].length) {
-					args.push(l[0] + '=' + l[1].join(','));
-					return;
-				}
-				if (gone.length)
-					args.push('del-' + l[0] + '=' + gone.join(','));
-				if (added.length)
-					args.push('add-' + l[0] + '=' + added.join(','));
-			});
-			var servers = splitList(dns.value).filter(function(v) { return v !== 'default'; }).join(',');
-			if (isNew ? servers : servers !== splitList(oldDns).join(','))
-				args.push('dns=' + (servers || 'default'));
-			if (!isNew && args.length === 1) {
-				ui.hideModal();
-				return Promise.resolve();
-			}
-			return api.run(SVC, isNew ? 'add' : 'update', args)
-				.then(ui.hideModal, api.fail).then(refresh);
-		};
-
-		ui.showModal(isNew ? _('Add rule') : oldName, [
-			api.field(_('Name'), name),
-			api.field(_('Type'), type),
-			api.field(_('Tunnel'), iface, _('Name of a VPN or proxy config; empty means the fastest tunnel')),
-			api.field(_('Client MACs'), macs, _('Whole-client rule: all traffic from these devices; cannot be combined with destinations')),
-			api.field(_('Client IPs'), clientIps, _('Devices or subnets by address, e.g. a guest VLAN; same rule as MACs')),
-			api.field(_('Domains'), domains, _('One per line; subdomains are matched too')),
-			api.field(_('IPs'), ips, _('IPv4 or IPv6 addresses and CIDR ranges, one per line')),
-			api.field(_('List URL'), listUrl, _('Downloaded when the router starts')),
-			api.field(_('List file'), listPath, _('A local file on the router')),
-			api.field(_('List refresh'), listRefresh, _('e.g. 12h or 1d')),
-			api.field(_('DNS'), dns, _('Servers for the rule\'s domains, e.g. 10.0.0.53; queries take the rule\'s path. default means the DNS service')),
-			api.modalActions(isNew ? _('Add') : _('Save'), save, self)
-		]);
-		return Promise.resolve();
 	}
 });
